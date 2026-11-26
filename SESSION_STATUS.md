@@ -1,6 +1,24 @@
 # Session status
 
-Updated 2026-11-07 (evening). Keep this file short: current state, next step, blockers. History lives in git.
+Updated 2026-11-26 (12:30 pm). Keep this file short: current state, next step, blockers. History lives in git.
+
+## 2026-11-26: phone 0.2.5-beta (20008), hold-to-talk
+
+- Symptom: on the phone, hold-to-talk did nothing. Cause: `MainActivity.onStop` hides the chat, which closes the
+  socket, and only the "Connect this phone" button reconnected, so the mic sat disabled with no message.
+- Fix (commit `67b53e5`): opening a chat reconnects endpoints this phone already holds an identity for
+  (`vault.lookup` only, creates nothing); while offline the mic connects instead of being ignored, with a status
+  hint. Replies, the Relay transcript and the Relay composer use the bot's name instead of "Hermes".
+- Tests: 253 unit tests pass (7 new in `PhoneReconnectTest`); new instrumented reconnect test fails on the old
+  code and passes on the new. `completionCanOverlapHideWithoutLockInversion` fails on the baseline too
+  (no-audio emulator).
+- Released on Play internal testing 11/26 12:25 pm. Play-signed APK (same cert as 20006):
+  `.local/releases/0.2.5-beta/phone-20008-play.apk`. Not yet on the phone; check hold-to-talk against critic's
+  `gateway.log` (`audio.start`) once it is.
+- Version codes only need to be unique across form factors: phone even, watch odd. Phone 20008 above watch
+  20007 is fine.
+- Emulator harness: `.local/venv` broke when Homebrew dropped Python 3.14.8; AVD `Hermes_M6_Phone` was
+  recreated (android-29 google_apis arm64, pixel_6).
 
 ## 2026-11-07: watch reply audio (Kitana), in progress
 
