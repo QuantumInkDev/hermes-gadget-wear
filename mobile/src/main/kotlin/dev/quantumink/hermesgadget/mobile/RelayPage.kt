@@ -195,7 +195,9 @@ internal fun RelaySection(
     relay: RelayUiState,
     requested: Boolean,
     actions: RelayActions,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Who replies: the profile's name (speakerName), so transcripts never read as a generic "Hermes". */
+    speaker: String = "Hermes"
 ) {
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Relay conversations", style = MaterialTheme.typography.titleMedium)
@@ -221,7 +223,7 @@ internal fun RelaySection(
                 TextButton({ actions.enable(false) }) { Text("Turn off Relay") }
             }
             RelayPhase.READY -> RelayReady(relay, actions)
-            RelayPhase.ATTACHING, RelayPhase.SELECTED -> RelaySelected(relay, actions)
+            RelayPhase.ATTACHING, RelayPhase.SELECTED -> RelaySelected(relay, actions, speaker)
         }
         if (relay.notice != RelayNotice.NONE) {
             Text(relayNoticeText(relay.notice), color = MaterialTheme.colorScheme.error)
@@ -240,7 +242,7 @@ internal fun RelaySection(
                 WakeControls(relay, actions)
             }
             MetadataIntents(relay, actions)
-            RetainedHistoryControls(relay, actions)
+            RetainedHistoryControls(relay, actions, speaker)
         }
     }
 }
@@ -327,7 +329,7 @@ private fun RelayConversationRow(item: ConversationItem, actions: RelayActions) 
 }
 
 @Composable
-private fun RelaySelected(relay: RelayUiState, actions: RelayActions) {
+private fun RelaySelected(relay: RelayUiState, actions: RelayActions, speaker: String) {
     Text(
         "In: " + (relay.selected?.title ?: "Untitled"),
         style = MaterialTheme.typography.labelLarge,
@@ -345,7 +347,7 @@ private fun RelaySelected(relay: RelayUiState, actions: RelayActions) {
     }
     relay.transcript.forEach { line ->
         Text(
-            (if (line.role == HistoryRole.USER) "You: " else "Hermes: ") + line.text,
+            (if (line.role == HistoryRole.USER) "You: " else "$speaker: ") + line.text,
             color = if (line.role == HistoryRole.USER) {
                 MaterialTheme.colorScheme.onSurfaceVariant
             } else {
@@ -495,7 +497,7 @@ private fun MetadataIntents(relay: RelayUiState, actions: RelayActions) {
 }
 
 @Composable
-private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions) {
+private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions, speaker: String) {
     var query by remember(relay.identity, relay.foregroundSession) { mutableStateOf("") }
     var days by remember(relay.retentionDays) {
         mutableStateOf(relay.retentionDays?.toString().orEmpty())
@@ -548,7 +550,7 @@ private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions) 
                     ) {
                         "You: "
                     } else {
-                        "Hermes: "
+                        "$speaker: "
                     }
                     ) +
                     it.text
@@ -653,7 +655,8 @@ internal fun RelayComposer(
     state: PhoneConversationState,
     draft: (String) -> Unit,
     send: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    speaker: String = "Hermes"
 ) {
     Column(
         modifier.fillMaxWidth().padding(16.dp),
@@ -663,7 +666,7 @@ internal fun RelayComposer(
             state.draft,
             draft,
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Message to Hermes") },
+            label = { Text("Message to $speaker") },
             enabled = state.relay.canSend && !state.sending,
             maxLines = 4
         )

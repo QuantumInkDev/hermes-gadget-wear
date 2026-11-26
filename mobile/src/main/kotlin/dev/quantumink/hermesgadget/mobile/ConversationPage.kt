@@ -229,7 +229,10 @@ internal fun ConversationContent(
                             Text(conversation.transcript)
                         }
                         if (conversation.reply.isNotBlank()) {
-                            Text("Response", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                speakerName(state.profile?.label, page?.profile?.name),
+                                style = MaterialTheme.typography.labelLarge
+                            )
                             StructuredReply(
                                 conversation,
                                 state.profile?.endpoint?.url.orEmpty() + ":" + state.sessionVersion,
@@ -269,7 +272,12 @@ internal fun ConversationContent(
                         }
 
                         if (state.profile?.endpoint?.isTls == true) {
-                            RelaySection(state.relay, state.relayRequested, relayActions)
+                            RelaySection(
+                                state.relay,
+                                state.relayRequested,
+                                relayActions,
+                                speaker = speakerName(state.profile.label, page?.profile?.name)
+                            )
                         }
 
                         if (
@@ -300,7 +308,8 @@ internal fun ConversationContent(
                                 send,
                                 Modifier.heightIn(
                                     max = controlsHeight
-                                ).verticalScroll(rememberScrollState())
+                                ).verticalScroll(rememberScrollState()),
+                                speaker = speakerName(state.profile?.label, page?.profile?.name)
                             )
                         } else {
                             ConversationControls(
@@ -309,7 +318,8 @@ internal fun ConversationContent(
                                 Modifier.heightIn(
                                     max = controlsHeight
                                 ).verticalScroll(rememberScrollState()),
-                                walking
+                                walking,
+                                connect
                             )
                         }
                     }

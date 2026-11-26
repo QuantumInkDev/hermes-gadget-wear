@@ -45,10 +45,14 @@ internal fun VoiceRecordButton(
     finish: () -> Unit,
     cancel: () -> Unit,
     holding: (Boolean) -> Unit,
-    size: Dp = 56.dp
+    size: Dp = 56.dp,
+    /** Set while the chat is offline: a press connects it (recording nothing) instead of being ignored. */
+    connect: (() -> Unit)? = null
 ) {
     val currentOwner by rememberUpdatedState(owner)
     val ready by rememberUpdatedState(enabled)
+    val offline by rememberUpdatedState(connect)
+    val live = enabled || connect != null
     val active by rememberUpdatedState(recording)
     val start by rememberUpdatedState(record)
     val send by rememberUpdatedState(finish)
@@ -60,7 +64,11 @@ internal fun VoiceRecordButton(
         if (outcome == VoiceMessageOutcome.SEND) send() else discard()
     }
     fun accessibleAction(): Boolean {
-        if (!ready) return false
+        if (!ready) {
+            val reconnect = offline ?: return false
+            reconnect()
+            return true
+        }
         if (active) {
             val outcome = gesture.end(SystemClock.uptimeMillis()) ?: return false
             hold(false)
@@ -82,7 +90,7 @@ internal fun VoiceRecordButton(
     Box(
         Modifier.size(size)
             .background(
-                if (enabled) {
+                if (live) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     MaterialTheme.colorScheme.surfaceContainerHighest
@@ -91,10 +99,19 @@ internal fun VoiceRecordButton(
             )
             .semantics {
                 role = Role.Button
-                contentDescription =
-                    if (recording) "Finish and send recording" else "Hold to record"
-                if (!enabled) disabled()
-                onClick(if (recording) "Finish and send" else "Start recording") {
+                contentDescription = when {
+                    recording -> "Finish and send recording"
+                    !enabled && connect != null -> "Connect to talk"
+                    else -> "Hold to record"
+                }
+                if (!live) disabled()
+                onClick(
+                    when {
+                        recording -> "Finish and send"
+                        !enabled && connect != null -> "Connect"
+                        else -> "Start recording"
+                    }
+                ) {
                     accessibleAction()
                 }
                 if (recording) {
@@ -115,11 +132,18 @@ internal fun VoiceRecordButton(
                     false
                 }
             }
-            .focusable(enabled)
+            .focusable(live)
             .pointerInput(gesture) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    if (!ready || active || currentOwner != owner ||
+                    if (!ready) {
+                        offline?.let {
+                            down.consume()
+                            it()
+                        }
+                        return@awaitEachGesture
+                    }
+                    if (active || currentOwner != owner ||
                         !gesture.begin(SystemClock.uptimeMillis())
                     ) {
                         return@awaitEachGesture
@@ -160,7 +184,7 @@ internal fun VoiceRecordButton(
         Icon(
             painterResource(R.drawable.ic_voice_mic),
             null,
-            tint = if (enabled) {
+            tint = if (live) {
                 MaterialTheme.colorScheme.onPrimary
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant

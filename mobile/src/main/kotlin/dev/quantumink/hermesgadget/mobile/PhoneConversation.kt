@@ -1,6 +1,9 @@
 package dev.quantumink.hermesgadget.mobile
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import dev.quantumink.hermesgadget.client.Cue
@@ -198,7 +201,8 @@ class PhoneConversation @JvmOverloads constructor(
         )
         relayForeground = PhoneRelay.foreground(getApplication()) { hide() }
         relaySession.open(profile.endpoint.url, relayForeground)
-        // An enrolled phone shows its saved Relay setting right away. Nothing is enrolled, created or connected here.
+        // An enrolled phone shows its saved Relay setting right away. Nothing is enrolled or created here; only a known
+        // identity reconnects (reconnectKnown).
         if (PhoneRelay.hasState(getApplication())) {
             val version = epoch
             val foreground = relayForeground
@@ -217,7 +221,40 @@ class PhoneConversation @JvmOverloads constructor(
                 }
             }
         }
+        reconnectKnown(profile)
     }
+
+    /**
+     * Like the watch, a chat this phone already paired with (or asked to) reconnects when it opens or the app returns, so
+     * hold-to-talk works without tapping Connect again. The lookup is read-only: a new endpoint still waits for Connect.
+     */
+    private fun reconnectKnown(profile: EndpointProfile) {
+        if (!profile.endpoint.isTls) return
+        val version = epoch
+        relayPrepare.execute {
+            val known = runCatching {
+                vault.lookup(profile.endpoint) is PhoneIdentityLookup.Known
+            }.getOrDefault(false)
+            synchronized(this) {
+                val current = mutable.value
+                if (PhoneReconnect.onOpen(
+                        known,
+                        active(version) && current.profile == profile,
+                        current.connection.status,
+                        localNetworkPermitted()
+                    )
+                ) {
+                    connect()
+                }
+            }
+        }
+    }
+
+    private fun localNetworkPermitted(): Boolean =
+        Build.VERSION.SDK_INT < 37 ||
+            getApplication<Application>().checkSelfPermission(
+                Manifest.permission.ACCESS_LOCAL_NETWORK
+            ) == PackageManager.PERMISSION_GRANTED
 
     private fun relayIdentity(profile: EndpointProfile, identity: DeviceIdentity) =
         EnrollmentIdentity(profile.endpoint.url, "phone:" + identity.deviceId)

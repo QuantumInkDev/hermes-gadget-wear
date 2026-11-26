@@ -60,7 +60,9 @@ internal fun ConversationControls(
     cancelTurn: () -> Unit,
     keyboardVisible: Boolean,
     modifier: Modifier = Modifier,
-    walking: WalkingActions? = null
+    walking: WalkingActions? = null,
+    /** Offline or failed: the microphone connects instead of sitting disabled. */
+    connect: (() -> Unit)? = null
 ) {
     val conversation = state.connection.conversation
     val listening = conversation.mode == ConversationMode.LISTENING
@@ -200,6 +202,9 @@ internal fun ConversationControls(
                         {
                             holding =
                                 it
+                        },
+                        connect = connect?.takeIf {
+                            PhoneReconnect.micConnects(state.visible, state.connection.status)
                         }
                     )
                 }
@@ -207,11 +212,7 @@ internal fun ConversationControls(
         }
         if (recording || state.draft.isBlank()) {
             Text(
-                if (recording) {
-                    "Slide left to cancel · release to send"
-                } else {
-                    "Hold to talk · slide left to cancel"
-                },
+                PhoneReconnect.micHint(recording, state.connection.status, connect != null),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

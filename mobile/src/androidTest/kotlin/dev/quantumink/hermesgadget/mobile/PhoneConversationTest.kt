@@ -102,6 +102,33 @@ class PhoneConversationTest {
         assertEquals(relay, RelaySettings.enabled(context))
     }
 
+    @Test fun aPairedChatReconnectsWhenItOpensAgainWhileANewOneWaitsForConnect() = fixture {
+            model,
+            profiles,
+            _,
+            directory
+        ->
+        model.open(profiles[0])
+        Thread.sleep(1500)
+        // A new endpoint: opening alone neither connects nor enrolls.
+        assertEquals(ConnectionStatus.OFFLINE, model.state.value.connection.status)
+        assertFalse(directory.exists())
+        model.connect()
+        await { model.state.value.connection.status == ConnectionStatus.PAIRED }
+        model.hide()
+        assertEquals(ConnectionStatus.OFFLINE, model.state.value.connection.status)
+        // Leaving and returning (as on screen-off) reconnects the known endpoint with no Connect tap, like the watch.
+        model.open(profiles[0])
+        await { model.state.value.connection.status == ConnectionStatus.PAIRED }
+        model.startRecording()
+        await { model.state.value.connection.conversation.mode == ConversationMode.LISTENING }
+        model.cancelRecording()
+        // The other endpoint was never paired, so it still waits.
+        model.open(profiles[1])
+        Thread.sleep(1500)
+        assertEquals(ConnectionStatus.OFFLINE, model.state.value.connection.status)
+    }
+
     @Test fun completionCanOverlapHideWithoutLockInversion() {
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -372,7 +399,8 @@ class PhoneConversationTest {
         skipHide: () -> Boolean = { false },
         body: (PhoneConversation, List<EndpointProfile>, ConversationVault, File) -> Unit
     ) {
-        assumeTrue(Build.MODEL.startsWith("sdk_"))
+        // Emulators only: newer images report the model as sdk_*, API 29 images only the product.
+        assumeTrue(Build.MODEL.startsWith("sdk_") || Build.PRODUCT.startsWith("sdk_"))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val arguments = InstrumentationRegistry.getArguments()
         assumeTrue(arguments.containsKey("phonePort1") && arguments.containsKey("phoneCertificate"))
