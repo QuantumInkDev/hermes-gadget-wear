@@ -31,6 +31,7 @@ import dev.quantumink.hermesgadget.protocol.relay.RelayTransport
 import dev.quantumink.hermesgadget.protocol.relay.RelayVectors
 import dev.quantumink.hermesgadget.protocol.relay.RequestId
 import dev.quantumink.hermesgadget.protocol.relay.TaskPage
+import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
 import dev.quantumink.hermesgadget.protocol.relay.state.ClockFix
 import dev.quantumink.hermesgadget.protocol.relay.state.RequestIdEntropy
 import dev.quantumink.hermesgadget.protocol.relay.state.ServerClock
@@ -231,6 +232,45 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
         refreshes++
         refreshHandler = handler
     }
+
+    // -- channel 5 (canonical voice) -------------------------------------------------------------------------
+
+    var voiceSink: ((ByteArray) -> Unit)? = null
+    var voiceGeneration = -1L
+    var voiceOpens = 0
+
+    /** Uplink frames written, in order. */
+    val voiceFrames = ArrayList<ByteArray>()
+
+    /** What the next uplink write answers. */
+    var voiceAnswer: VoiceSend = VoiceSend.SENT
+
+    override fun openVoice(generation: Long, sink: (ByteArray) -> Unit): Boolean {
+        if (generation != this.generation) return false
+        log.add("voice:open")
+        voiceOpens++
+        voiceGeneration = generation
+        voiceSink = sink
+        return true
+    }
+
+    override fun sendVoice(generation: Long, frame: ByteArray): VoiceSend {
+        if (generation != voiceGeneration || voiceSink == null) return VoiceSend.CLOSED
+        val answer = voiceAnswer
+        if (answer == VoiceSend.SENT) {
+            log.add("voice:frame")
+            voiceFrames.add(frame.copyOf())
+        }
+        return answer
+    }
+
+    override fun closeVoice() {
+        voiceSink = null
+        voiceGeneration = -1L
+    }
+
+    /** The server writes one downlink channel-5 frame (the connection thread hands it to the sink). */
+    fun downlink(frame: ByteArray) = requireNotNull(voiceSink) { "voice not open" }(frame)
 
     fun methods(): List<String> = sent.map { it.method }
 

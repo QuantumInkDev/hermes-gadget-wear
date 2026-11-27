@@ -10,6 +10,7 @@ import dev.quantumink.hermesgadget.protocol.relay.RelayNegotiation
 import dev.quantumink.hermesgadget.protocol.relay.RelayOptIn
 import dev.quantumink.hermesgadget.protocol.relay.RelayRefusal
 import dev.quantumink.hermesgadget.protocol.relay.RelayTransport
+import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -183,8 +184,45 @@ class DirectConnection(
                     { handler(RelayCallResult.Refused(RelayRefusal.QUEUE_FULL)) }
                 )
             }
+
+            override fun openVoice(generation: Long, sink: (ByteArray) -> Unit): Boolean {
+                synchronized(voiceLock) {
+                    if (generation != channel.currentGeneration || socket == null) return false
+                    voiceGeneration = generation
+                    voiceSink = sink
+                    return true
+                }
+            }
+
+            override fun sendVoice(generation: Long, frame: ByteArray): VoiceSend {
+                // Called from the controller thread: OkHttp's send is thread-safe, and nothing here may fail the socket.
+                val active = socket
+                if (active == null || generation != voiceGeneration ||
+                    generation != channel.currentGeneration
+                ) {
+                    return VoiceSend.CLOSED
+                }
+                if (active.queueSize() > VOICE_QUEUE_BYTES) return VoiceSend.BACKPRESSURE
+                return if (active.send(frame.toByteString())) VoiceSend.SENT else VoiceSend.CLOSED
+            }
+
+            override fun closeVoice() {
+                synchronized(voiceLock) {
+                    voiceGeneration = -1L
+                    voiceSink = null
+                }
+            }
         }
     }
+    private val voiceLock = Any()
+
+    @Volatile private var voiceGeneration = -1L
+
+    @Volatile private var voiceSink: ((ByteArray) -> Unit)? = null
+
+    /** Channel-5 frames dropped because no voice sink was open for their generation (counted, never parsed further). */
+    @Volatile var droppedVoiceFrames = 0L
+        private set
     private fun offeredFormats(direction: String): Set<String> {
         val formats = (capabilities[direction] as? JsonObject)?.get("formats") as? JsonArray
         return formats?.mapNotNull { (it as? JsonPrimitive)?.content }?.toSet() ?: setOf("pcm16")
@@ -344,6 +382,7 @@ class DirectConnection(
         if (!desired || stopped.get()) return
         generation++
         relayChannel?.open(generation)
+        clearVoice()
         diagnostics.reset(diagnosticTransport, now())
         val epoch = generation
         handshake = newHandshake()
@@ -416,6 +455,22 @@ class DirectConnection(
                     dispatch {
                         if (epoch != generation) return@dispatch
                         handshake.recordInbound(now())
+                        if (relayChannel != null && copy.isNotEmpty() &&
+                            (copy[0].toInt() and 255) == VOICE_CHANNEL
+                        ) {
+                            // Canonical voice: never the stock conversation, and only for the generation that negotiated it.
+                            val sink = voiceSink
+                            if (sink != null && handshake.canSendConversation &&
+                                voiceGeneration == epoch
+                            ) {
+                                sink(copy)
+                            } else {
+                                droppedVoiceFrames++
+                            }
+                            activityAt = now()
+                            publish()
+                            return@dispatch
+                        }
                         BinaryFrame.parse(copy, if (petEnabled) setOf(4) else emptySet())?.let {
                             if (it.channel == 4) {
                                 if (handshake.canSendConversation) {
@@ -609,6 +664,7 @@ class DirectConnection(
     ) {
         generation++
         relayChannel?.close(generation)
+        clearVoice()
         socket?.cancel()
         socket = null
         handshake.close()
@@ -662,6 +718,7 @@ class DirectConnection(
         reconnectAt = null
         generation++
         relayChannel?.close(generation)
+        clearVoice()
         socket?.cancel()
         socket = null
         handshake.close()
@@ -795,6 +852,7 @@ class DirectConnection(
     override fun close() {
         if (!stopped.compareAndSet(false, true)) return
         relayChannel?.close(generation + 1)
+        clearVoice()
         socket?.cancel()
         timer.shutdownNow()
         executor.shutdownNow().forEach { (it as? Work)?.rejected?.invoke() }
@@ -816,8 +874,21 @@ class DirectConnection(
         }
     }
 
+    private fun clearVoice() {
+        synchronized(voiceLock) {
+            voiceGeneration = -1L
+            voiceSink = null
+        }
+    }
+
     private companion object {
         /** A relay frame is at most 64 KiB: refuse new ones once this many bytes wait on the socket. */
         const val RELAY_QUEUE_BYTES = 262_144L
+
+        /** Canonical voice binary channel (design §6.3); never a stock channel. */
+        const val VOICE_CHANNEL = 5
+
+        /** The stock native uplink bound (design §7.3): above it a capture stops locally; the socket is kept. */
+        const val VOICE_QUEUE_BYTES = 32_000L
     }
 }

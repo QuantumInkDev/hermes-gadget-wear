@@ -150,7 +150,27 @@ interface RelayTransport {
 
     /** Invalidate delayed frames of the previous controller scope before selection, leave, hide or replacement. */
     fun invalidatePending() = Unit
+
+    /**
+     * Canonical voice (design §4.1 layer 4): after `relay.voice.info` succeeded on socket [generation], channel-5 binary
+     * frames of that generation go to [sink] (on the connection's thread; it must post and return) and never reach the
+     * stock conversation. False when [generation] is no longer the served one, or the transport has no voice support:
+     * voice then stays unavailable. Every new generation starts closed again.
+     */
+    fun openVoice(generation: Long, sink: (ByteArray) -> Unit): Boolean = false
+
+    /**
+     * Writes one channel-5 uplink frame on [generation]. Never fails the socket: a full send queue answers
+     * [VoiceSend.BACKPRESSURE] (the caller stops and discards its capture, design §7.3).
+     */
+    fun sendVoice(generation: Long, frame: ByteArray): VoiceSend = VoiceSend.CLOSED
+
+    /** Withdraws the voice sink; later channel-5 frames are dropped. */
+    fun closeVoice() = Unit
 }
+
+/** What one channel-5 uplink write did. Only [SENT] put bytes on the socket. */
+enum class VoiceSend { SENT, BACKPRESSURE, CLOSED }
 
 /**
  * The ONE owner of raw `relay.request` / `relay.response` traffic of a connection. It is not thread-safe: every

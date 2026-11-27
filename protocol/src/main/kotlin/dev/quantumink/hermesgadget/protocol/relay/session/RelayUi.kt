@@ -190,9 +190,13 @@ data class RelayUiState(
     val busy: Boolean = false,
     /** The typed composer may send into the selected conversation. */
     val canSend: Boolean = false,
-    /** Canonical voice is not exposed in this stage: inside a selected Relay conversation the microphone stays off. */
+    /**
+     * Hold-to-talk may start inside the selected Relay conversation: only when this socket negotiated canonical voice
+     * input (`relay.voice.info`). Otherwise the microphone stays off there and the user types.
+     */
     val micAvailable: Boolean = false,
-    val wake: WakeView = WakeView()
+    val wake: WakeView = WakeView(),
+    val voice: VoiceView = VoiceView()
 ) {
     /** True when a selected Relay conversation owns the composer (stock chat input must not be used). */
     val relayOwnsComposer: Boolean get() = retainedSelected != null || selected != null ||

@@ -47,8 +47,14 @@ internal class RelaySocketFixture(
 
         @Volatile var cancelled = false
 
+        /** Binary frames the client wrote (channel 5 voice in these tests). */
+        val binary = CopyOnWriteArrayList<ByteArray>()
+
+        /** What [queueSize] reports: lets a test model a slow uplink without a socket. */
+        @Volatile var queued = 0L
+
         override fun request(): Request = request
-        override fun queueSize(): Long = 0
+        override fun queueSize(): Long = queued
         override fun send(text: String): Boolean {
             if (refuseSends) return false
             val parsed = Json.parseToJsonElement(text).jsonObject
@@ -69,7 +75,13 @@ internal class RelaySocketFixture(
             }
             return true
         }
-        override fun send(bytes: ByteString): Boolean = true
+        override fun send(bytes: ByteString): Boolean {
+            if (refuseSends) return false
+            binary.add(bytes.toByteArray())
+            return true
+        }
+
+        fun deliverBinary(bytes: ByteArray) = listener.onMessage(this, ByteString.of(*bytes))
         override fun close(code: Int, reason: String?): Boolean = true
         override fun cancel() {
             cancelled = true

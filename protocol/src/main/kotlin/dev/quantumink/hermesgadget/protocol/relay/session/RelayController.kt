@@ -87,6 +87,42 @@ import dev.quantumink.hermesgadget.protocol.relay.state.TurnKey
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnLedger
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnPhase
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceCaptureLedger
+import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
+import dev.quantumink.hermesgadget.protocol.relay.state.AggregateShape
+import dev.quantumink.hermesgadget.protocol.relay.voice.AbortCode
+import dev.quantumink.hermesgadget.protocol.relay.voice.AdmissionOutcome
+import dev.quantumink.hermesgadget.protocol.relay.voice.BeginOutcome
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureBilling
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureEffect
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureEnd
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureFailure
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureFormat
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureKey
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureLifecycle
+import dev.quantumink.hermesgadget.protocol.relay.voice.CapturePlan
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureResult
+import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureStarted
+import dev.quantumink.hermesgadget.protocol.relay.voice.DownlinkEvent
+import dev.quantumink.hermesgadget.protocol.relay.voice.DownlinkStream
+import dev.quantumink.hermesgadget.protocol.relay.voice.DraftOutcome
+import dev.quantumink.hermesgadget.protocol.relay.voice.ResultOutcome
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechDelivery
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechId
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechRequest
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechResult
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechState
+import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechStyle
+import dev.quantumink.hermesgadget.protocol.relay.voice.UplinkCapture
+import dev.quantumink.hermesgadget.protocol.relay.voice.UplinkRefusal
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceAdmission
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceAvailability
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceCalls
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceDirection
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceFrame
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceLimits
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceParse
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceStream
+import dev.quantumink.hermesgadget.protocol.relay.voice.PlanRefusal as CapturePlanRefusal
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeAnswer
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeCalls
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeTarget
@@ -858,6 +894,53 @@ class RelayController(
     private var wakeSendSerial = 0L
     private val wakeAnswers = LinkedHashMap<WakeTargetId, WakeAnswer>()
 
+    // -- canonical voice (V5): transient, never stored except through the capture ledger ----------------------------
+
+    /** The voice negotiated on ONE socket generation (design §4.1 layer 3). */
+    private class VoiceSocket(val generation: Long, val availability: VoiceAvailability)
+
+    /** The one live recording. Its audio is memory only and never touches the disk. */
+    private class LiveCapture(
+        val key: CaptureKey,
+        val bound: BindingToken,
+        val generation: Long,
+        val stream: VoiceStream,
+        var uplink: UplinkCapture
+    ) {
+        /** Encoded frames recorded before the server accepted `capture.start`, oldest first. */
+        val held = ArrayDeque<ByteArray>()
+        var started = false
+        var released = false
+    }
+
+    /** Automatic speech of one voice turn of THIS foreground session: asked at most once (plus receipt reads of the same id). */
+    private class LiveSpeech(val turn: TurnKey) {
+        var speechId: SpeechId? = null
+        var bound: BindingToken? = null
+        var attempts = 0
+        var done = false
+        var inFlight = false
+    }
+
+    private class Speaking(val id: SpeechId, val generation: Long, var stream: DownlinkStream)
+
+    private var voiceSocket: VoiceSocket? = null
+    private var voiceAsked = -1L
+    private var voiceAskSerial = -1L
+    private var liveCapture: LiveCapture? = null
+    private var voicePhase = VoicePhase.IDLE
+    private var voiceCapture: CaptureKey? = null
+    private var voiceNotice = VoiceNotice.NONE
+    private var voiceNoticeSerial = 0L
+    private var voiceDraft: VoiceDraft? = null
+    private var voiceStreamCounter = 0
+    private val voicePolls = HashMap<CaptureKey, Int>()
+    private val liveSpeeches = LinkedHashMap<TurnKey, LiveSpeech>()
+    private var speaking: Speaking? = null
+    private var speechGeneration = 0L
+    private var speaker: VoiceSpeaker? = null
+    private var conciseSpeech = false
+
     // -- public API (thread-safe) ------------------------------------------------------------------------------
 
     fun prepare(identity: EnrollmentIdentity, foregroundSession: Long = 0) = post {
@@ -1070,10 +1153,66 @@ class RelayController(
         publish()
     }
 
+
+    // -- canonical voice (V5): every call below is a deliberate user action or the microphone it started ----------
+
+    /** Hold-to-talk pressed in the selected conversation. [done] runs on the controller thread: the capture id, or null (nothing started). */
+    fun voicePress(done: (String?) -> Unit) = post { done(pressVoice()) }
+
+    /** One PCM16 LE microphone frame (16 kHz mono) of [capture]. */
+    fun voiceAudio(capture: String, pcm: ByteArray) {
+        val copy = pcm.copyOf()
+        post { onVoiceAudio(capture, copy) }
+    }
+
+    /** Released: the microphone has delivered its last frame of [capture]; it is sent now. */
+    fun voiceRelease(capture: String) = post {
+        liveCapture?.takeIf { it.key.captureId.value == capture }?.let { releaseLive(it) }
+        publish()
+    }
+
+    /** Slide-left, a microphone failure, or the press ended too early: nothing is sent; the server drops what it holds. */
+    fun voiceCancel(capture: String, why: VoiceNotice = VoiceNotice.NONE) = post {
+        liveCapture?.takeIf { it.key.captureId.value == capture }?.let {
+            endLive(it, cancel = true, notice = why, discard = it.started)
+        }
+        publish()
+    }
+
+    /** Stop of reply speech ([generation] null: whatever plays). */
+    fun voiceStopSpeech(generation: Long? = null) = post {
+        if (generation == null || speaking?.generation == generation) stopSpeech()
+        publish()
+    }
+
+    /** The foreground phone output for Relay server speech, or null when nothing may play. [concise] is walking mode. */
+    fun voiceSpeaker(output: VoiceSpeaker?, concise: Boolean = false) = post {
+        if (output == null || output !== speaker) stopSpeech()
+        speaker = output
+        conciseSpeech = concise
+        maybeSpeak()
+        publish()
+    }
+
+    /** The composer took [id]'s draft text. */
+    fun voiceDraftTaken(id: String) = post {
+        if (voiceDraft?.id == id) {
+            voiceDraft = null
+            publish()
+        }
+    }
+
+    /** The user forgets the ended voice records (billing notes) of this profile, which otherwise block a new press for 24 h. */
+    fun clearVoiceNotes() = post {
+        dismissVoiceNotes()
+        publish()
+    }
+
     /** The screen is hidden or replaced: transient work stops; the stored state stays; nothing re-attaches by itself. */
     fun hide(expectedSession: Long? = null) = post {
         if (expectedSession != null && foregroundSession != expectedSession) return@post
         endSession(attachAgain = false)
+        speaker = null
         transport = null
         channel = RelayChannelState.Closed
         readyGeneration = -1
@@ -1907,6 +2046,7 @@ class RelayController(
      * disable and a changed profile never do.
      */
     private fun endSession(attachAgain: Boolean) {
+        voiceSessionEnded(attachAgain)
         transport?.invalidatePending()
         inboxRun = null
         runtime =
@@ -2094,6 +2234,7 @@ class RelayController(
     }
 
     private fun continueAfterReady(record: EnrollmentRecord) {
+        askVoiceInfo()
         val intent = record.createIntent
         val selected = record.selectedConversationId
         if (intent == null && selected != null && attachedOnce) {
@@ -3024,6 +3165,10 @@ class RelayController(
                         next.withDelivery(it.delivery)
                 }
             }
+            if (obligation.kind == EvictionKind.REVOKED && obligation.conversationId == null) {
+                // Voice records retire with the revoked enrollment; nothing is reactivated (design §5.1, §11 "Revoke").
+                next = next.copy(captures = next.captures.retireScope(owner).ledger)
+            }
             if (!adopt(next)) {
                 unsaved = true
                 continue
@@ -3471,6 +3616,7 @@ class RelayController(
             ) {
                 return publish()
             }
+            voiceSelectionChanged()
             transcript.clear()
         }
         attachedOnce = true
@@ -3621,12 +3767,14 @@ class RelayController(
             // A failed commit sets its own notice: it must not be overwritten by the one above.
             advance(rt.withDelivery(cleared.delivery))
         }
+        resumeVoice(bound)
         publish()
         schedulePoll()
     }
 
     private fun leaveConversation() {
         cacheReview = null
+        voiceSelectionChanged()
         transport?.invalidatePending()
         val record = record() ?: return
         val bound = token
@@ -3811,6 +3959,7 @@ class RelayController(
             review -> requireReview()
             reattach -> reattach()
         }
+        voiceTurnsChanged()
         publish()
     }
 
@@ -4457,6 +4606,7 @@ class RelayController(
             // A gap or a snapshot requirement: history and tasks are read again from a fresh attach. Nothing is resent.
             reattach()
         }
+        if (!deleted) voiceTurnsChanged()
     }
 
     private fun updateTitle(summary: ConversationSummary) {
@@ -4484,6 +4634,7 @@ class RelayController(
         val record = record() ?: return
         val selected = owner == namespace() && record.selectedConversationId == target
         if (selected) {
+            voiceSelectionChanged()
             transport?.invalidatePending()
             pollTimer?.cancel()
             flow++
@@ -4520,6 +4671,812 @@ class RelayController(
         evictOwed()
         if (section != null) notice = RelayNotice.CONVERSATION_DELETED
     }
+
+    // -- canonical voice (V5) ---------------------------------------------------------------------------------
+    //
+    // Hold-to-talk inside the selected conversation (design §3.1): the microphone runs on the phone, the audio goes to
+    // `relay.voice.capture.*` on channel 5 (never the stock `audio.start`), the server transcribes ONCE, and the
+    // transcript becomes ONE ordinary TEXT turn through the existing ledger (prepare + link + submit plan in one write).
+    // Live reply speech of such a turn is requested once, in server mode, while this foreground session lasts.
+
+    private fun voiceShape(rt: RelayRuntime) = AggregateShape(rt.histories.size, rt.deliveries.size)
+
+    private fun voiceFlag(notice: VoiceNotice) {
+        voiceNotice = notice
+        voiceNoticeSerial++
+    }
+
+    private fun voiceIdle(notice: VoiceNotice? = null) {
+        voicePhase = VoicePhase.IDLE
+        voiceCapture = null
+        if (notice != null) voiceFlag(notice)
+    }
+
+    /** `relay.info` lists every capture method: the server offers canonical voice input to this device. */
+    private fun voiceListed(): Boolean = VOICE_CAPTURE.all(::supports)
+
+    /** Layer 3 of design §4.1, once per socket generation. A failure, `null` input or no common format keeps voice off. */
+    private fun askVoiceInfo() {
+        val link = transport ?: return
+        val generation = socketGeneration
+        if (voiceSocket?.generation == generation || !supports(RelayMethod.VOICE_INFO) ||
+            !voiceListed() || (voiceAsked == generation && voiceAskSerial == serial)
+        ) {
+            return
+        }
+        voiceAsked = generation
+        voiceAskSerial = serial
+        request(VoiceCalls.info()) { result ->
+            if (generation != socketGeneration || transport !== link) return@request
+            val answer = (result as? RelayCallResult.Outcome)?.outcome
+            val info = (answer as? RelayOutcome.Success)?.value
+            if (info == null) {
+                (answer as? RelayOutcome.Failed)?.error?.let {
+                    if (it.action != RelayErrorAction.RETRY_SAME_REQUEST &&
+                        it.action != RelayErrorAction.FAILED
+                    ) {
+                        commonError(it, null, 0)
+                    }
+                }
+                return@request publish()
+            }
+            val availability = info.negotiate(VOICE_FORMATS, VOICE_FORMATS)
+            if (availability.canCapture &&
+                link.openVoice(generation) { bytes -> post { onVoiceFrame(generation, bytes) } }
+            ) {
+                voiceSocket = VoiceSocket(generation, availability)
+                // The attach may have finished before this answer: its receipts are read now.
+                token?.let { if (!attaching) resumeVoice(it) }
+            }
+            publish()
+        }
+    }
+
+    private fun voiceOffered(): Boolean =
+        voiceSocket?.let { it.generation == socketGeneration && it.availability.canCapture } == true &&
+            voiceListed()
+
+    /** C1 (design §5.2): selected, bound on this generation, nothing of the user's own still awaited here. */
+    private fun voiceAvailable(): Boolean {
+        val bound = token ?: return false
+        val rt = runtime ?: return false
+        if (!voiceOffered() || !isReady() || attaching || unsaved || retainedSelected != null ||
+            liveCapture != null || voicePhase != VoicePhase.IDLE ||
+            record()?.selectedConversationId != bound.conversationId ||
+            blocked(bound.conversationId.value) || !rt.authority.isCurrent(bound)
+        ) {
+            return false
+        }
+        return rt.ledger.entriesFor(bound.scope).none {
+            it.key.conversation.conversationId == bound.conversationId && awaiting(it)
+        }
+    }
+
+    private fun nextVoiceStream(): VoiceStream {
+        voiceStreamCounter = voiceStreamCounter % MAX_VOICE_STREAM + 1
+        return requireNotNull(VoiceStream.of(voiceStreamCounter))
+    }
+
+    private fun pressVoice(): String? {
+        if (!voiceAvailable()) {
+            publish()
+            return null
+        }
+        val rt = requireNotNull(runtime)
+        val bound = requireNotNull(token)
+        val at = now()
+        if (at == null) {
+            voiceFlag(VoiceNotice.NOT_SENT)
+            publish()
+            return null
+        }
+        stopSpeech() // a new capture stops speech first (design §11)
+        val begun = rt.captures.begin(rt.ledger, rt.authority, bound, at, entropy, voiceShape(rt))
+        val key = when (val outcome = begun.result) {
+            is BeginOutcome.Began -> outcome.key
+            is BeginOutcome.Backpressure, is BeginOutcome.AggregateTooMany -> {
+                voiceFlag(VoiceNotice.PENDING_REVIEW)
+                publish()
+                return null
+            }
+            is BeginOutcome.Refused -> {
+                voiceFlag(VoiceNotice.NOT_SENT)
+                publish()
+                return null
+            }
+        }
+        val stream = nextVoiceStream()
+        val format = CaptureFormat.PCM16
+        val planned = begun.ledger.planStart(rt.ledger, rt.authority, bound, key, stream, format)
+        val call = (planned.result as? CapturePlan.Planned)?.call
+        // Persist-before-start: the `recording` record is durable before `capture.start` is written.
+        if (call == null || !adopt(rt.copy(captures = planned.ledger))) {
+            voiceFlag(if (call == null) VoiceNotice.NOT_SENT else VoiceNotice.STORAGE)
+            publish()
+            return null
+        }
+        val live = LiveCapture(
+            key,
+            bound,
+            socketGeneration,
+            stream,
+            UplinkCapture.start(stream, format)
+        )
+        liveCapture = live
+        voicePhase = VoicePhase.STARTING
+        voiceCapture = key
+        voiceDraft = null
+        voiceNotice = VoiceNotice.NONE
+        request(call) { result -> onCaptureStarted(live, result) }
+        publish()
+        return key.captureId.value
+    }
+
+    private fun liveValid(live: LiveCapture): Boolean =
+        liveCapture === live && token === live.bound && live.generation == socketGeneration &&
+            voiceSocket?.generation == live.generation &&
+            runtime?.authority?.isCurrent(live.bound) == true
+
+    private fun onCaptureStarted(live: LiveCapture, result: RelayCallResult<CaptureStarted>) {
+        val started = ((result as? RelayCallResult.Outcome)?.outcome as? RelayOutcome.Success)?.value
+        if (liveCapture !== live) {
+            // Cancelled, lost or replaced while `start` was in flight: drop whatever the server accepted.
+            if (started != null || result is RelayCallResult.TimedOut) sendDiscard(live.key)
+            return publish()
+        }
+        if (started == null) {
+            val error = ((result as? RelayCallResult.Outcome)?.outcome as? RelayOutcome.Failed)?.error
+            val notice = when (error?.code) {
+                RelayErrorCode.BUSY, RelayErrorCode.RATE_LIMITED -> VoiceNotice.BUSY
+                else -> VoiceNotice.NOT_SENT
+            }
+            endLive(live, cancel = true, notice = notice, discard = result is RelayCallResult.TimedOut)
+            if (error != null && error.action != RelayErrorAction.RETRY_SAME_REQUEST &&
+                error.action != RelayErrorAction.FAILED
+            ) {
+                commonError(error, null, 0)
+            }
+            return publish()
+        }
+        if (started.captureId != live.key.captureId || started.stream != live.stream) {
+            notice = RelayNotice.ANOMALY
+            endLive(live, cancel = true, notice = VoiceNotice.NOT_SENT, discard = true)
+            return publish()
+        }
+        live.started = true
+        if (!liveValid(live)) {
+            endLive(live, cancel = true, notice = VoiceNotice.NOT_SENT, discard = true)
+            return publish()
+        }
+        if (!live.released) voicePhase = VoicePhase.RECORDING
+        while (live.held.isNotEmpty()) {
+            if (!writeVoice(live, live.held.removeFirst())) return publish()
+        }
+        if (live.released) finishCapture(live)
+        publish()
+    }
+
+    /** One uplink frame on the live capture's socket generation. Backpressure discards the capture and keeps the socket. */
+    private fun writeVoice(live: LiveCapture, frame: ByteArray): Boolean {
+        val link = transport
+        return when (link?.sendVoice(live.generation, frame) ?: VoiceSend.CLOSED) {
+            VoiceSend.SENT -> true
+            VoiceSend.BACKPRESSURE -> {
+                endLive(live, cancel = true, notice = VoiceNotice.UPLINK_SLOW, discard = true)
+                false
+            }
+            VoiceSend.CLOSED -> {
+                endLive(live, cancel = false, notice = VoiceNotice.NOT_SENT, discard = false)
+                false
+            }
+        }
+    }
+
+    private fun onVoiceAudio(capture: String, pcm: ByteArray) {
+        val live = liveCapture ?: return
+        if (live.key.captureId.value != capture || live.released) return
+        if (!liveValid(live)) {
+            endLive(live, cancel = true, notice = VoiceNotice.NOT_SENT, discard = live.started)
+            return publish()
+        }
+        if (pcm.isEmpty() || pcm.size % 2 != 0) return
+        val step = live.uplink.pcm(pcm)
+        val frame = step.frame
+        if (frame == null) {
+            // The recording reached the server's length or size bound: it ends here and is sent (as stock does at its cap).
+            if (step.refusal == UplinkRefusal.TOO_LONG || step.refusal == UplinkRefusal.TOO_MANY_FRAMES ||
+                step.refusal == UplinkRefusal.TOO_MANY_BYTES
+            ) {
+                releaseLive(live)
+            } else {
+                endLive(live, cancel = true, notice = VoiceNotice.NOT_SENT, discard = live.started)
+            }
+            return publish()
+        }
+        live.uplink = step.capture
+        val bytes = frame.encode()
+        if (!live.started) {
+            // Frames before the server accepted `start` would be dropped there: they wait here, in order.
+            live.held.addLast(bytes)
+            return
+        }
+        if (!writeVoice(live, bytes)) publish()
+    }
+
+    private fun releaseLive(live: LiveCapture) {
+        if (live.released) return
+        live.released = true
+        voicePhase = VoicePhase.SENDING
+        if (live.started) finishCapture(live)
+    }
+
+    /** Release: `finishing` is durable BEFORE `capture.finish` is written; a refused snapshot discards instead (design §8.2 step 2). */
+    private fun finishCapture(live: LiveCapture) {
+        val rt = runtime
+        val at = now()
+        if (rt == null || at == null || !liveValid(live)) {
+            return endLive(live, cancel = true, notice = VoiceNotice.NOT_SENT, discard = true)
+        }
+        val step = rt.captures.planFinish(
+            rt.ledger,
+            rt.authority,
+            live.bound,
+            live.key,
+            live.stream,
+            live.uplink.counts(),
+            at,
+            voiceShape(rt)
+        )
+        when (val plan = step.result) {
+            is CapturePlan.Refused -> endLive(
+                live,
+                cancel = true,
+                notice = when (plan.reason) {
+                    CapturePlanRefusal.TOO_SHORT, CapturePlanRefusal.NO_AUDIO -> VoiceNotice.TOO_SHORT
+                    CapturePlanRefusal.SNAPSHOT_TOO_MANY -> VoiceNotice.PENDING_REVIEW
+                    else -> VoiceNotice.NOT_SENT
+                },
+                discard = true
+            )
+            is CapturePlan.Planned -> {
+                if (!adopt(rt.copy(captures = step.ledger))) {
+                    // Not durable: `finish` is never written; the server's audio is dropped instead.
+                    return endLive(live, cancel = true, notice = VoiceNotice.STORAGE, discard = true)
+                }
+                liveCapture = null
+                voicePhase = VoicePhase.SENDING
+                voicePolls[live.key] = 0
+                request(plan.call) { result -> onCaptureAnswer(live.key, result) }
+            }
+        }
+    }
+
+    /** The recording ends locally (cancel, failure, too short) or its audio is gone (lost). Nothing was sealed or billed. */
+    private fun endLive(live: LiveCapture, cancel: Boolean, notice: VoiceNotice, discard: Boolean) {
+        if (liveCapture === live) liveCapture = null
+        val rt = runtime
+        val at = now()
+        if (rt != null && at != null) {
+            val step = if (cancel) rt.captures.cancel(live.key, at) else rt.captures.lose(live.key, at)
+            if (step.result) advance(rt.copy(captures = forgetPlain(step.ledger, live.key)))
+        }
+        if (discard) sendDiscard(live.key)
+        if (voiceCapture == live.key) voiceIdle(notice) else voiceFlag(notice)
+    }
+
+    private fun sendDiscard(key: CaptureKey) {
+        // Best effort, answer ignored: it only drops audio or a transcript the server may still hold.
+        request(VoiceCalls.captureDiscard(key.captureId)) { }
+    }
+
+    /**
+     * A terminal record whose billing truth needs no keeping (not billed, or settled normally) is forgotten at once, so the
+     * sixteen-record bound only ever holds unknown or billed failures (design §8.4 "retained ≤ 24 h").
+     */
+    private fun forgetPlain(captures: VoiceCaptureLedger, key: CaptureKey): VoiceCaptureLedger {
+        val entry = captures.entry(key) ?: return captures
+        if (!entry.lifecycle.terminal) return captures
+        val keep = entry.end == CaptureEnd.UNKNOWN_OUTCOME ||
+            (entry.end == CaptureEnd.FAILED && entry.billing == CaptureBilling.MAY_HAVE_BEEN_BILLED)
+        return if (keep) captures else captures.dismiss(key).ledger
+    }
+
+    private fun onCaptureAnswer(key: CaptureKey, result: RelayCallResult<CaptureResult>) {
+        val rt = runtime ?: return
+        val at = now() ?: return
+        when (result) {
+            is RelayCallResult.Outcome -> when (val outcome = result.outcome) {
+                is RelayOutcome.Success -> applyCaptureResult(rt, key, outcome.value, at)
+                is RelayOutcome.Failed -> {
+                    val step = rt.captures.onError(key, outcome.error, at)
+                    val ended = step.result.ended
+                    keepCaptures(rt, forgetPlain(step.ledger, key), step.effects)
+                    when {
+                        ended == CaptureEnd.NOT_SEALED -> captureEnded(key, VoiceNotice.LOST_NOT_BILLED)
+                        ended == CaptureEnd.UNKNOWN_OUTCOME ->
+                            captureEnded(key, VoiceNotice.UNKNOWN_MAY_BE_BILLED)
+                        outcome.error.action == RelayErrorAction.RETRY_SAME_REQUEST ->
+                            pollCapture(key, backoff(voicePolls[key] ?: 0))
+                        outcome.error.action == RelayErrorAction.FAILED -> pollCapture(key, 0)
+                        else -> {
+                            // The binding or authority changed: the receipt is read again after the next attach.
+                            voicePolls.remove(key)
+                            if (voiceCapture == key) voiceIdle()
+                            commonError(outcome.error, null, 0)
+                        }
+                    }
+                }
+                is RelayOutcome.Uncorrelated, is RelayOutcome.Invalid -> {
+                    notice = RelayNotice.ANOMALY
+                    pollCapture(key, backoff(voicePolls[key] ?: 0))
+                }
+            }
+            // The answer may be lost: only a receipt read follows, never a second transcription.
+            RelayCallResult.TimedOut -> pollCapture(key, backoff(voicePolls[key] ?: 0))
+            is RelayCallResult.Refused ->
+                if (busyLocally(result)) {
+                    pollCapture(key, backoff(voicePolls[key] ?: 0))
+                } else {
+                    voicePolls.remove(key)
+                    if (voiceCapture == key) voiceIdle()
+                }
+            RelayCallResult.Closed -> {
+                voicePolls.remove(key)
+                if (voiceCapture == key) voiceIdle()
+            }
+        }
+        publish()
+    }
+
+    /** A capture transition: persisted when it says so (billing evidence, lifecycle); otherwise kept in memory only. */
+    private fun keepCaptures(rt: RelayRuntime, captures: VoiceCaptureLedger, effects: List<CaptureEffect>) {
+        if (CaptureEffect.PersistAggregate in effects) {
+            advance(rt.copy(captures = captures))
+        } else {
+            runtime = rt.copy(captures = captures)
+        }
+    }
+
+    private fun captureEnded(key: CaptureKey, notice: VoiceNotice) {
+        voicePolls.remove(key)
+        if (voiceCapture == key) voiceIdle(notice) else voiceFlag(notice)
+    }
+
+    /** The next receipt read (long-poll) of a capture whose `finish` may have left. Bounded; the next attach reads again. */
+    private fun pollCapture(key: CaptureKey, delayMs: Long) {
+        val attempt = (voicePolls[key] ?: 0) + 1
+        if (attempt > MAX_VOICE_POLLS) {
+            voicePolls.remove(key)
+            if (voiceCapture == key) voiceIdle()
+            return
+        }
+        voicePolls[key] = attempt
+        val read = {
+            val plan = runtime?.captures?.planResult(key, voiceWaitMs())
+            val call = (plan as? CapturePlan.Planned)?.call
+            if (call == null || token?.conversation != key.conversation) {
+                voicePolls.remove(key)
+                if (voiceCapture == key) voiceIdle()
+                publish()
+            } else {
+                request(call) { result -> onCaptureAnswer(key, result) }
+            }
+        }
+        if (delayMs <= 0) read() else later(delayMs) { read() }
+    }
+
+    /** The long-poll wait: inside the local request deadline, never above the server's bound. */
+    private fun voiceWaitMs(): Int =
+        (timing.requestTimeoutMs - VOICE_WAIT_MARGIN_MS).coerceIn(0, VoiceLimits.RESULT_WAIT_MS.toLong()).toInt()
+
+    private fun applyCaptureResult(
+        rt: RelayRuntime,
+        key: CaptureKey,
+        value: CaptureResult,
+        at: ServerInstant
+    ) {
+        val step = rt.captures.onResult(rt.ledger, key, value, at)
+        when (val outcome = step.result) {
+            is ResultOutcome.Progress -> {
+                keepCaptures(rt, step.ledger, step.effects)
+                if (voiceCapture == key) voicePhase = VoicePhase.TRANSCRIBING
+                pollCapture(key, 0)
+            }
+            ResultOutcome.TranscriptReady -> {
+                voicePolls.remove(key)
+                admitTranscript(rt.copy(captures = step.ledger), key, value, at)
+            }
+            is ResultOutcome.Ended -> {
+                advance(rt.copy(captures = forgetPlain(step.ledger, key)))
+                val billed = step.ledger.entry(key)?.billing == CaptureBilling.MAY_HAVE_BEEN_BILLED
+                captureEnded(
+                    key,
+                    when (outcome.reason) {
+                        CaptureEnd.EMPTY -> VoiceNotice.EMPTY
+                        CaptureEnd.TRANSCRIPT_TOO_LONG -> VoiceNotice.TRANSCRIPT_TOO_LONG
+                        CaptureEnd.PRE_SEAL_FAILED ->
+                            if (outcome.failure == CaptureFailure.TOO_SHORT) {
+                                VoiceNotice.TOO_SHORT
+                            } else {
+                                VoiceNotice.NOT_SENT
+                            }
+                        CaptureEnd.UNKNOWN_OUTCOME -> VoiceNotice.UNKNOWN_MAY_BE_BILLED
+                        CaptureEnd.DISCARDED -> VoiceNotice.NONE
+                        else ->
+                            if (billed) VoiceNotice.FAILED_MAY_BE_BILLED else VoiceNotice.FAILED_NOT_BILLED
+                    }
+                )
+            }
+            is ResultOutcome.Ignored -> voicePolls.remove(key)
+        }
+    }
+
+    /**
+     * C4 holds: the transcript is prepared, linked and planned for submit in ONE encrypted write, then written. Otherwise it
+     * comes back as an unsent draft in the composer (design §8.2, §8.3). Never a second admission for one capture.
+     */
+    private fun admitTranscript(
+        base: RelayRuntime,
+        key: CaptureKey,
+        value: CaptureResult,
+        at: ServerInstant
+    ) {
+        val bound = token
+        val link = transport
+        val step = VoiceAdmission.admit(
+            base.ledger,
+            base.captures,
+            key,
+            value,
+            base.authority,
+            at,
+            entropy,
+            voiceShape(base)
+        )
+        when (val outcome = step.outcome) {
+            is AdmissionOutcome.Linked -> {
+                val correlation = link?.correlation()
+                val planned = if (bound != null && correlation != null &&
+                    bound.conversation == key.conversation
+                ) {
+                    step.turns.planSubmit(outcome.turn, base.authority, bound, at, correlation)
+                } else {
+                    null
+                }
+                val dispatch = (planned?.result as? PlanOutcome.Planned)?.dispatch
+                if (planned == null || dispatch == null || correlation == null ||
+                    !adopt(base.copy(ledger = planned.ledger, captures = step.captures))
+                ) {
+                    return offerVoiceDraft(base, key, value)
+                }
+                resubmits[outcome.turn] = 0
+                rememberLiveSpeech(outcome.turn)
+                captureEnded(key, VoiceNotice.NONE)
+                notice = RelayNotice.NONE
+                request(dispatch.call, correlation) { result ->
+                    answerTurnCall(dispatch.ref, outcome.turn, result)
+                    schedulePoll()
+                    publish()
+                }
+                sendDiscard(key) // the durable turn holds the words now: erase the server's copy early
+                schedulePoll()
+            }
+            is AdmissionOutcome.DraftOnly -> {
+                advance(base.copy(captures = settleDraft(step.captures, key, at)))
+                voiceDraft = VoiceDraft(key.captureId.value, outcome.draft.text)
+                captureEnded(key, VoiceNotice.DRAFT_OFFERED)
+                sendDiscard(key)
+            }
+            is AdmissionOutcome.Refused -> offerVoiceDraft(base, key, value)
+            is AdmissionOutcome.AlreadyLinked, is AdmissionOutcome.NotEligible -> {
+                if (base.captures !== runtime?.captures) advance(base)
+                captureEnded(key, VoiceNotice.NONE)
+            }
+        }
+    }
+
+    /** The transcript could not become a turn now: the user gets it as an editable draft, never a silent loss. */
+    private fun offerVoiceDraft(base: RelayRuntime, key: CaptureKey, value: CaptureResult) {
+        val offered = base.captures.offerDraft(base.ledger, key, value)
+        val draft = (offered.result as? DraftOutcome.Offered)?.draft
+        if (draft == null) {
+            if (base.captures !== runtime?.captures) advance(base)
+            return captureEnded(key, VoiceNotice.NOT_SENT)
+        }
+        val at = now()
+        advance(
+            base.copy(
+                captures = if (at != null) settleDraft(offered.ledger, key, at) else offered.ledger
+            )
+        )
+        voiceDraft = VoiceDraft(key.captureId.value, draft.text)
+        captureEnded(key, VoiceNotice.DRAFT_OFFERED)
+        sendDiscard(key)
+    }
+
+    /** The draft text now lives in the composer (memory only); its record is resolved and forgotten. */
+    private fun settleDraft(
+        captures: VoiceCaptureLedger,
+        key: CaptureKey,
+        at: ServerInstant
+    ): VoiceCaptureLedger {
+        val ended = captures.endDraft(key, at)
+        return if (ended.result) forgetPlain(ended.ledger, key) else captures
+    }
+
+    /** After a receipt changed the ledger: linked captures of settled turns end; a finished voice turn may be spoken. */
+    private fun voiceTurnsChanged() {
+        // Voice records are only touched on a socket that negotiated voice: a typed-only session carries them unchanged.
+        if (!voiceOffered()) return
+        val rt = runtime
+        val at = now()
+        if (rt != null && at != null && rt.captures.size > 0) {
+            val settled = rt.captures.settleLinked(rt.ledger, at)
+            if (settled.result > 0) {
+                var captures = settled.ledger
+                for (entry in rt.captures.entries) {
+                    if (entry.lifecycle == CaptureLifecycle.ADMITTING) {
+                        captures = forgetPlain(captures, entry.key)
+                    }
+                }
+                advance(rt.copy(captures = captures))
+            }
+        }
+        maybeSpeak()
+    }
+
+    /** A fresh attach: recordings without audio are lost, old records pruned, and this conversation's receipts read again. */
+    private fun resumeVoice(bound: BindingToken) {
+        if (!voiceOffered()) return
+        val rt = runtime ?: return
+        val at = now() ?: return
+        if (rt.captures.size > 0) {
+            var captures = rt.captures.reconcileRecordings(at).ledger
+            captures = captures.settleLinked(rt.ledger, at).ledger
+            captures = captures.prune(at).ledger
+            for (entry in captures.entries) captures = forgetPlain(captures, entry.key)
+            if (captures !== rt.captures) advance(rt.copy(captures = captures))
+        }
+        val current = runtime ?: return
+        for (entry in current.captures.entriesFor(bound.scope)) {
+            val waiting = entry.lifecycle == CaptureLifecycle.FINISHING ||
+                entry.lifecycle == CaptureLifecycle.AWAITING_RESULT
+            if (waiting && entry.key.conversation == bound.conversation && entry.key !in voicePolls) {
+                voicePolls[entry.key] = 0
+                pollCapture(entry.key, 0)
+            }
+        }
+        maybeSpeak()
+    }
+
+    /** Selection change, leave or deletion: a recording is cancelled; speech of the old conversation stops; drafts stay put. */
+    private fun voiceSelectionChanged() {
+        liveCapture?.let { endLive(it, cancel = true, notice = VoiceNotice.NONE, discard = it.started) }
+        stopSpeech()
+        voiceDraft = null
+        voiceIdle()
+    }
+
+    /** The socket generation (or the foreground session) ended: its recording is lost, speech stops, voice is off until asked again. */
+    private fun voiceSessionEnded(attachAgain: Boolean) {
+        liveCapture?.let { endLive(it, cancel = false, notice = VoiceNotice.NOT_SENT, discard = false) }
+        liveCapture = null
+        val spoken = speaking
+        speaking = null
+        speechGeneration++
+        spoken?.let { speaker?.stop(it.generation) }
+        voiceSocket = null
+        voiceAsked = -1L
+        voicePolls.clear()
+        transport?.closeVoice()
+        if (!attachAgain) liveSpeeches.clear()
+        voiceIdle()
+    }
+
+    private fun dismissVoiceNotes() {
+        val rt = runtime ?: return
+        val scope = scope() ?: return
+        var captures = rt.captures
+        for (entry in rt.captures.entriesFor(scope)) {
+            if (entry.lifecycle.terminal) captures = captures.dismiss(entry.key).ledger
+        }
+        if (captures !== rt.captures) adopt(rt.copy(captures = captures))
+        if (voiceNotice == VoiceNotice.PENDING_REVIEW) voiceNotice = VoiceNotice.NONE
+    }
+
+    private fun heldVoiceNotes(): Int {
+        val scope = scope() ?: return 0
+        return runtime?.captures?.entriesFor(scope)?.count { it.lifecycle.terminal } ?: 0
+    }
+
+    // -- live reply speech (design §9.5, server mode only) ------------------------------------------------------
+
+    private fun rememberLiveSpeech(turn: TurnKey) {
+        while (liveSpeeches.size >= MAX_LIVE_SPEECHES) liveSpeeches.remove(liveSpeeches.keys.first())
+        liveSpeeches[turn] = LiveSpeech(turn)
+    }
+
+    /** At most one automatic `live` request per voice turn of this foreground session, when its receipt is terminal. */
+    private fun maybeSpeak() {
+        val bound = token ?: return
+        val rt = runtime ?: return
+        val socket = voiceSocket ?: return
+        if (speaker == null || liveCapture != null || speaking != null || voicePhase != VoicePhase.IDLE ||
+            socket.generation != socketGeneration || !supports(RelayMethod.VOICE_SPEAK) ||
+            CaptureFormat.PCM16 !in socket.availability.serverSpeechFormats ||
+            liveSpeeches.values.any { it.inFlight }
+        ) {
+            return
+        }
+        for (live in liveSpeeches.values.toList()) {
+            if (live.done || live.turn.conversation != bound.conversation) continue
+            val entry = rt.ledger.entry(live.turn)
+            if (entry == null || entry.phase == TurnPhase.REFUSED) {
+                live.done = true
+                continue
+            }
+            if (entry.phase != TurnPhase.TERMINAL) continue
+            return requestLiveSpeech(live, bound)
+        }
+    }
+
+    private fun mintSpeechId(): SpeechId? {
+        val rt = runtime ?: return null
+        val at = now() ?: return null
+        val minted = (RequestIds.mint(at, entropy) as? MintResult.Minted)?.id ?: return null
+        if (rt.ledger.entries.any { it.key.requestId.value == minted.value } ||
+            rt.captures.entries.any {
+                it.key.captureId.value == minted.value || it.linkedRequest?.value == minted.value
+            }
+        ) {
+            return null
+        }
+        return SpeechId.of(minted.value)
+    }
+
+    private fun requestLiveSpeech(live: LiveSpeech, bound: BindingToken) {
+        if (live.bound !== bound) {
+            // A speech id is one request: under another binding the parameters differ, so a fresh id is used.
+            live.speechId = null
+            live.bound = bound
+        }
+        val id = live.speechId ?: mintSpeechId()
+        if (id == null) {
+            live.done = true
+            return
+        }
+        live.speechId = id
+        live.inFlight = true
+        val call = VoiceCalls.speak(
+            bound.ref,
+            SpeechRequest.Live(
+                id,
+                live.turn.requestId,
+                null,
+                if (conciseSpeech) SpeechStyle.CONCISE else SpeechStyle.FULL,
+                SpeechDelivery.Server(CaptureFormat.PCM16)
+            )
+        )
+        request(call) { result ->
+            live.inFlight = false
+            onSpeakAnswer(live, bound, id, result)
+            publish()
+        }
+    }
+
+    private fun onSpeakAnswer(
+        live: LiveSpeech,
+        bound: BindingToken,
+        id: SpeechId,
+        result: RelayCallResult<SpeechResult>
+    ) {
+        fun retry() {
+            live.attempts++
+            if (live.attempts > MAX_SPEAK_ATTEMPTS) {
+                live.done = true
+                return
+            }
+            later(backoff(live.attempts)) { maybeSpeak() }
+        }
+        when (result) {
+            is RelayCallResult.Outcome -> when (val outcome = result.outcome) {
+                is RelayOutcome.Success -> {
+                    live.done = true
+                    val value = outcome.value
+                    when (value.state) {
+                        SpeechState.PREPARING, SpeechState.STREAMING -> startSpeech(id, bound, value)
+                        SpeechState.FAILED -> voiceFlag(VoiceNotice.SPEECH_FAILED)
+                        SpeechState.ABORTED -> voiceFlag(VoiceNotice.SPEECH_INTERRUPTED)
+                        else -> Unit // off, no_final, not_speakable, unavailable, completed, stopped, unknown: nothing to play
+                    }
+                }
+                is RelayOutcome.Failed -> when (outcome.error.code) {
+                    // Not visible yet, or capacity: the SAME speech id may ask again, inside the live window only.
+                    RelayErrorCode.TEMPORARILY_UNAVAILABLE, RelayErrorCode.BUSY,
+                    RelayErrorCode.RATE_LIMITED -> retry()
+                    else -> {
+                        live.done = true
+                        val action = outcome.error.action
+                        if (action != RelayErrorAction.FAILED &&
+                            action != RelayErrorAction.RETRY_SAME_REQUEST
+                        ) {
+                            commonError(outcome.error, null, 0)
+                        }
+                    }
+                }
+                is RelayOutcome.Uncorrelated, is RelayOutcome.Invalid -> live.done = true
+            }
+            // The answer may be lost: the same id is a receipt read, never a second synthesis.
+            RelayCallResult.TimedOut -> retry()
+            is RelayCallResult.Refused -> if (busyLocally(result)) retry() else live.done = true
+            RelayCallResult.Closed -> live.done = true
+        }
+    }
+
+    private fun startSpeech(id: SpeechId, bound: BindingToken, value: SpeechResult) {
+        val sink = speaker
+        val stream = value.stream
+        if (sink == null || stream == null || token !== bound || liveCapture != null ||
+            voicePhase != VoicePhase.IDLE
+        ) {
+            request(VoiceCalls.stop(id)) { }
+            return
+        }
+        val generation = ++speechGeneration
+        speaking = Speaking(id, generation, DownlinkStream.open(stream, CaptureFormat.PCM16))
+        sink.begin(generation)
+    }
+
+    /** A channel-5 frame of [generation] (connection thread → here). Only the current stream of the current speech plays. */
+    private fun onVoiceFrame(generation: Long, raw: ByteArray) {
+        if (generation != socketGeneration || voiceSocket?.generation != generation) return
+        val current = speaking ?: return
+        val frame = when (val parsed = VoiceFrame.parse(raw, VoiceDirection.DOWNLINK)) {
+            is VoiceParse.Parsed -> parsed.frame
+            is VoiceParse.Refused -> {
+                // A malformed frame of OUR stream ends the speech (design §7.2); another stream's is ignored.
+                if (raw.size > 1 && (raw[1].toInt() and 0xff) == current.stream.stream.value) {
+                    stopSpeech(VoiceNotice.SPEECH_INTERRUPTED)
+                    publish()
+                }
+                return
+            }
+            VoiceParse.NotVoice -> return
+        }
+        val step = current.stream.accept(frame)
+        current.stream = step.stream
+        when (val event = step.event) {
+            is DownlinkEvent.Audio -> speaker?.audio(current.generation, frame.body)
+            is DownlinkEvent.Completed -> {
+                speaking = null
+                speaker?.end(current.generation)
+                publish()
+            }
+            is DownlinkEvent.Aborted -> {
+                speaking = null
+                speechGeneration++
+                speaker?.stop(current.generation)
+                if (event.code != AbortCode.STOPPED) voiceFlag(VoiceNotice.SPEECH_INTERRUPTED)
+                publish()
+            }
+            is DownlinkEvent.Violation -> {
+                stopSpeech(VoiceNotice.SPEECH_INTERRUPTED)
+                publish()
+            }
+            is DownlinkEvent.Header, is DownlinkEvent.Ignored -> Unit
+        }
+    }
+
+    /** Stop-first (design §5.2 C7): the generation moves before the output stops; then `speak.stop` is sent. */
+    private fun stopSpeech(notice: VoiceNotice? = null) {
+        val current = speaking ?: return
+        speaking = null
+        speechGeneration++
+        speaker?.stop(current.generation)
+        request(VoiceCalls.stop(current.id)) { }
+        if (notice != null) voiceFlag(notice)
+    }
+
 
     // -- the user interface state ------------------------------------------------------------------------------
 
@@ -4680,8 +5637,19 @@ class RelayController(
             canSend =
             retainedSelected == null && phase == RelayPhase.SELECTED && token != null &&
                 selectedId != null,
-            micAvailable = false,
-            wake = wakeView()
+            micAvailable = voiceAvailable(),
+            wake = wakeView(),
+            voice = VoiceView(
+                offered = voiceOffered() && retainedSelected == null,
+                available = voiceAvailable(),
+                phase = voicePhase,
+                capture = voiceCapture?.captureId?.value,
+                notice = voiceNotice,
+                noticeSerial = voiceNoticeSerial,
+                draft = voiceDraft,
+                speaking = speaking != null,
+                heldNotes = heldVoiceNotes()
+            )
         )
         inboxUpdates(filteredInbox(inbox?.peek()), inboxStatus)
         listener(ui)
@@ -4744,5 +5712,26 @@ class RelayController(
         const val DIGEST_BYTES = 4
         const val MAX_BACKOFF_SHIFT = 5
         const val MAX_HISTORY_RESTARTS = 2
+
+        /** Every capture method must be listed for the microphone to be offered (design §4.2). */
+        val VOICE_CAPTURE = setOf(
+            RelayMethod.VOICE_CAPTURE_START,
+            RelayMethod.VOICE_CAPTURE_FINISH,
+            RelayMethod.VOICE_CAPTURE_RESULT,
+            RelayMethod.VOICE_CAPTURE_DISCARD
+        )
+
+        /**
+         * POLICY: the phone captures and plays PCM16 only. Every voice server offers it, and it needs no codec on the phone
+         * and no decoder on the server for input (no `audio_decode` failure class).
+         */
+        val VOICE_FORMATS = setOf(CaptureFormat.PCM16)
+        const val MAX_VOICE_STREAM = 255
+
+        /** Receipt reads of one capture before the next attach reads again (each long-polls up to the wait below). */
+        const val MAX_VOICE_POLLS = 30
+        const val VOICE_WAIT_MARGIN_MS = 5_000L
+        const val MAX_LIVE_SPEECHES = 8
+        const val MAX_SPEAK_ATTEMPTS = 6
     }
 }
