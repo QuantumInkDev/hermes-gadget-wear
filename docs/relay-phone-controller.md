@@ -289,8 +289,10 @@ controlled production-controller/connection replay, not Android/native or live p
 ### 5.8 Screen, microphone, lifecycle
 
 The existing phone screen gains one "Relay conversations" section (off by default) and, inside a selected Relay conversation, a
-typed composer in place of the stock controls. **The microphone is unavailable there** (`InputRoute.UNAVAILABLE`): audio is never
-routed to the physical-device stock chat and an executing stock transcript is never resubmitted. Hiding or replacing the screen
+typed composer in place of the stock controls. Until V5 the microphone was unavailable there. Since V5 (phone 0.2.7-beta) it
+records canonical voice (`InputRoute.RELAY`) only when the socket negotiated `relay.voice.info` input; otherwise it stays
+unavailable with "type instead" (`InputRoute.UNAVAILABLE`). Either way audio is never routed to the physical-device stock chat
+and an executing stock transcript is never resubmitted (see `relay-canonical-voice-plan.md` V5). Hiding or replacing the screen
 withdraws the `PhoneRelaySession` foreground lease before `RelayController.hide()`: timers and requests stop, the socket closes, nothing re-attaches by itself. Themes, art and the
 stock controls are untouched.
 

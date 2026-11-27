@@ -273,6 +273,18 @@ Exit: report; ONE review. No controller, Android or transport side effects.
 
 ### V5 — Phone voice integration (with/after Task3 phone controller base)
 
+Status (phone 0.2.7-beta, branch `feat/phone-relay-voice`): **source implemented for input and live server speech; not reviewed,
+not on a device.** Implemented: voice negotiation per socket generation, the channel-5 sink and non-failing uplink backpressure in
+`DirectConnection`, hold/release/slide-left with persist-before-start and persist-before-finish, receipt-only reads, one-write
+prepare+link+submit or an unsent draft (C4), restore/reconnect drafts, truthful billing notices, live `server` speech (PCM16) of a
+voice turn once per foreground session with stop-first Stop and press. PCM16 is the only format both ways (no codec on the phone,
+no server decoder for input). Terminal records without a billing unknown are forgotten at once; billing notes are user-clearable.
+Not implemented here (open): BYOK `client` mode (the `SpeechResult` voice hint carries no TTS model, so client mode would regress the
+0.2.6 per-profile model fix; it needs a wire `model` member first), deliberate Replay/More/Resume and notification Play,
+`SpeechRoutePolicy`/`EARBUDS_ONLY`/muted-until-verified routing (playback uses the existing focus/noisy stop), walking concise
+controls beyond the `concise` style, live speech of typed turns (kept off so typed sending behaves exactly as before), Compose UI
+tests and every V7/V8 gate.
+
 Depends on: Task3 controller base (negotiation, info gating, own enrollment/profile pinning, binding lifecycle,
 encrypted durable ledger store with persist-before-send and `TooMany` handling, receipt-first reconcile) and V4.
 

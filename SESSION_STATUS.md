@@ -1,6 +1,23 @@
 # Session status
 
-Updated 2026-11-26 (7:45 pm). Keep this file short: current state, next step, blockers. History lives in git.
+Updated 2026-11-27 (11:30 am). Keep this file short: current state, next step, blockers. History lives in git.
+
+## 2026-11-27: phone 0.2.7-beta (20011), Relay hold-to-talk (plan V5) — NOT released
+
+- Inside a selected Relay conversation the composer now has a microphone when the server advertises Relay voice input
+  (`relay.voice.info` input on this socket). Hold, speak, let go: it sends right away and the transcript shows as the
+  user's own message. Slide left cancels. No voice advertised: typed-only with "type instead". Stock chat unchanged.
+- Audio goes only to `relay.voice.capture.*` on channel 5 (PCM16), never to the stock chat; records are durable before
+  start/finish; only receipt reads after a lost answer; a transcript that can't be auto-sent (reconnect, restore, hide,
+  too late) lands in the message box as an unsent draft. Reply speech of a voice turn: server mode only, once, Stop works.
+- Branch `feat/phone-relay-voice` (off `relay/delivery` f6e44ee), not pushed. Tests: protocol 1,018 (22 new), mobile 260,
+  client 23, wear 18 unit tests pass; `:mobile:lintDebug` clean. Bundle (upload key, same cert as 0.2.6):
+  `.local/releases/0.2.7-beta/quantum-relay-phone-0.2.7-beta-20011.aab`. Not on Play, not on the phone.
+- Server needs, per profile: `enable_relay_conversations` + `enable_relay_voice_input` (and `enable_relay_voice_output`
+  plus ffmpeg for reply speech) with the core voice seam installed; otherwise the phone stays typed-only by design.
+- Open: BYOK client-mode Relay speech (wire `SpeechResult` has no TTS `model`, so it would undo the 0.2.6 fix),
+  Replay/More/notification Play, routing policy, Compose UI tests, every V7/V8 device gate. Version code 20011 is odd
+  (the phone-even/watch-odd habit): the next watch build must skip 20011.
 
 ## 2026-11-26 (evening): phone 0.2.6-beta (20010), wrong voice on the phone — NOT released
 
