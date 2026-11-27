@@ -1,7 +1,9 @@
 package dev.quantumink.hermesgadget.protocol.relay.session
 
 import dev.quantumink.hermesgadget.protocol.relay.ReceiptStatus
+import dev.quantumink.hermesgadget.protocol.relay.RelayCallResult
 import dev.quantumink.hermesgadget.protocol.relay.RelayChannelState
+import dev.quantumink.hermesgadget.protocol.relay.RelayRefusal
 import dev.quantumink.hermesgadget.protocol.relay.RequestId
 import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
 import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureLifecycle
@@ -301,6 +303,61 @@ class RelayVoiceControllerTest {
         assertEquals(1, fx.frames("relay.turn.submit").size)
         assertEquals(1, fx.frames("relay.voice.capture.finish").size)
         assertEquals(1, fx.frames("relay.voice.capture.start").size)
+    }
+
+    @Test fun aFinishThatNeverLeftIsWrittenAgainUnchangedNotReadAsLost() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 13)
+        fx.controller.voiceRelease(capture)
+        fx.run()
+        val first = fx.transport.next("relay.voice.capture.finish")
+        first.answered = true
+        first.deliver(RelayCallResult.Refused(RelayRefusal.TOO_MANY_OUTSTANDING))
+        fx.run()
+        assertTrue(fx.frames("relay.voice.capture.result").isEmpty())
+        fx.advanceTime(5_000)
+        val second = fx.transport.next("relay.voice.capture.finish")
+        assertEquals(first.params, second.params)
+        answerCapture(
+            fx,
+            "relay.voice.capture.finish",
+            "v4-input-uplink-pcm.json",
+            "uplink-pcm/finish-ok-queued"
+        )
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
+        assertEquals(1, fx.frames("relay.turn.submit").size)
+        assertEquals(1, fx.frames("relay.voice.capture.start").size)
+    }
+
+    @Test fun aRefusedReceiptReadStopsQuietlyAndTheNextAttachReadsAgain() {
+        val fx = voiceReady()
+        recordAndSeal(fx)
+        fx.answerError("relay.voice.capture.result", "invalid_request")
+        fx.advanceTime(60_000)
+        assertEquals(1, fx.frames("relay.voice.capture.result").size)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertEquals(VoiceNotice.NONE, fx.ui.voice.notice)
+        // The record still waits (nothing was claimed lost) and is read again after the next attach.
+        assertEquals(
+            CaptureLifecycle.AWAITING_RESULT.name,
+            fx.store.reread().snapshot.captures.records.single().state
+        )
+        fx.disconnect()
+        fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods))
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
+        fx.listAnd(Dto.summary())
+        fx.attachTo(Dto.binding(2))
+        assertEquals(2, fx.frames("relay.voice.capture.result").size)
     }
 
     @Test fun aTranscriptAfterAReconnectIsAnUnsentDraftNotATurn() {

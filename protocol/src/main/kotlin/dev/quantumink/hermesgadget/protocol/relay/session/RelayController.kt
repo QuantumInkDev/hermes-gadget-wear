@@ -4959,7 +4959,7 @@ class RelayController(
                 liveCapture = null
                 voicePhase = VoicePhase.SENDING
                 voicePolls[live.key] = 0
-                request(plan.call) { result -> onCaptureAnswer(live.key, result) }
+                request(plan.call) { result -> onCaptureAnswer(live.key, result, plan.call) }
             }
         }
     }
@@ -5001,7 +5001,16 @@ class RelayController(
         return if (keep) captures else captures.dismiss(key).ledger
     }
 
-    private fun onCaptureAnswer(key: CaptureKey, result: RelayCallResult<CaptureResult>) {
+    /**
+     * The answer to `finish` ([finish] is that call) or to a receipt read. Only receipt reads follow an answer that may have
+     * been lost; the same `finish` is written again only when it provably never left (the server reads a repeated `finish`
+     * as a receipt anyway). Nothing here starts a second capture or a second transcription.
+     */
+    private fun onCaptureAnswer(
+        key: CaptureKey,
+        result: RelayCallResult<CaptureResult>,
+        finish: RelayCall<CaptureResult>? = null
+    ) {
         val rt = runtime ?: return
         val at = now() ?: return
         when (result) {
@@ -5020,7 +5029,12 @@ class RelayController(
                             captureEnded(key, VoiceNotice.UNKNOWN_MAY_BE_BILLED)
                         outcome.error.action == RelayErrorAction.RETRY_SAME_REQUEST ->
                             pollCapture(key, backoff(voicePolls[key] ?: 0))
-                        outcome.error.action == RelayErrorAction.FAILED -> pollCapture(key, 0)
+                        // A refused `finish` (e.g. after its deadline): one receipt read settles what the server holds.
+                        outcome.error.action == RelayErrorAction.FAILED && finish != null ->
+                            pollCapture(key, backoff(voicePolls[key] ?: 0))
+                        // A refused receipt read: stop here; the next attach reads the receipt again.
+                        outcome.error.action == RelayErrorAction.FAILED ->
+                            captureEnded(key, VoiceNotice.NONE)
                         else -> {
                             // The binding or authority changed: the receipt is read again after the next attach.
                             voicePolls.remove(key)
@@ -5037,7 +5051,10 @@ class RelayController(
             // The answer may be lost: only a receipt read follows, never a second transcription.
             RelayCallResult.TimedOut -> pollCapture(key, backoff(voicePolls[key] ?: 0))
             is RelayCallResult.Refused ->
-                if (busyLocally(result)) {
+                if (busyLocally(result) && finish != null) {
+                    // Never written: the very same `finish` goes again (bounded), not a receipt read that would answer "lost".
+                    refinish(key, finish)
+                } else if (busyLocally(result)) {
                     pollCapture(key, backoff(voicePolls[key] ?: 0))
                 } else {
                     voicePolls.remove(key)
@@ -5049,6 +5066,17 @@ class RelayController(
             }
         }
         publish()
+    }
+
+    private fun refinish(key: CaptureKey, finish: RelayCall<CaptureResult>) {
+        val attempt = (voicePolls[key] ?: 0) + 1
+        if (attempt > MAX_VOICE_POLLS) return captureEnded(key, VoiceNotice.NONE)
+        voicePolls[key] = attempt
+        later(backoff(attempt)) {
+            if (runtime?.captures?.entry(key)?.lifecycle == CaptureLifecycle.FINISHING) {
+                request(finish) { result -> onCaptureAnswer(key, result, finish) }
+            }
+        }
     }
 
     /** A capture transition: persisted when it says so (billing evidence, lifecycle); otherwise kept in memory only. */
@@ -5140,7 +5168,7 @@ class RelayController(
                     }
                 )
             }
-            is ResultOutcome.Ignored -> voicePolls.remove(key)
+            is ResultOutcome.Ignored -> captureEnded(key, VoiceNotice.NONE)
         }
     }
 
