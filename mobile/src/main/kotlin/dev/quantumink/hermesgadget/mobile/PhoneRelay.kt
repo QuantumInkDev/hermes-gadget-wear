@@ -70,6 +70,16 @@ internal object PhoneRelay {
     private val LIVE = setOf(VoicePhase.STARTING, VoicePhase.RECORDING)
     private val SEALING = setOf(VoicePhase.SENDING, VoicePhase.TRANSCRIBING)
 
+    /**
+     * The text a Send sends: inside a Relay conversation only the Relay composer's own draft, outside it only the stock
+     * draft. A Relay draft (typed or a transcript handed back) is never sent to the stock chat, even after a leave.
+     */
+    fun sendable(state: PhoneConversationState): String = when (typedRoute(state.relay)) {
+        InputRoute.RELAY -> state.relayDraft
+        InputRoute.STOCK -> state.draft
+        InputRoute.UNAVAILABLE -> ""
+    }
+
     /** A transcript handed back as a draft joins what the user already typed; it is never sent by itself. */
     fun mergeDraft(current: String, transcript: String): String =
         (if (current.isBlank()) transcript else current.trimEnd() + " " + transcript).take(8192)

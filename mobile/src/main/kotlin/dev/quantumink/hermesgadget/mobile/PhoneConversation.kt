@@ -76,7 +76,12 @@ data class PhoneConversationState(
     /** Observed output of the current response playback; never a preference or device identity. */
     val output: PlaybackOutput = PlaybackOutput.UNKNOWN,
     /** Microphone level of a Relay hold-to-talk (its frames go to the controller, not to [connection]). */
-    val relayLevel: Float = 0f
+    val relayLevel: Float = 0f,
+    /**
+     * The Relay composer's own draft (typed text and transcripts handed back unsent). Never [draft]: nothing of a Relay
+     * conversation can be sent to the stock chat.
+     */
+    val relayDraft: String = ""
 ) {
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
@@ -106,7 +111,11 @@ class PhoneConversation @JvmOverloads constructor(
     private val relayFactory: (Application, (RelayUiState) -> Unit) -> RelayController =
         PhoneRelay::controller
 ) : AndroidViewModel(application) {
-    private class Saved(var draft: String = "", var reply: String = "")
+    private class Saved(
+        var draft: String = "",
+        var reply: String = "",
+        val relay: RelayDraft = RelayDraft()
+    )
     private val saved = LinkedHashMap<String, Saved>()
     private val mutable = MutableStateFlow(PhoneConversationState())
     val state = mutable.asStateFlow()
@@ -131,19 +140,44 @@ class PhoneConversation @JvmOverloads constructor(
     private val cues = RecordingCues(application)
     private val walking by lazy { WalkingPreferences(application) }
 
-    /** A Relay hold-to-talk: its capture id once the controller accepted the press (design §11 "Hold"). */
-    private class RelayRecording(val version: Long) {
-        @Volatile var capture: String? = null
-        var released = false
-        var cancelled = false
+    /** The microphone side of a Relay hold-to-talk; the controller owns the capture (design §11 "Hold"). */
+    private val relayHold = RelayHold(
+        object : RelayHold.Port {
+            override fun startMic(recording: RelayHold.Recording, id: String) =
+                startRelayMic(recording, id)
+            override fun stopMic() {
+                capture?.stop()
+            }
+            override fun finishMic(): Boolean = capture?.finish() == true
+            override fun cue(cue: Cue) = cues.play(cue)
+            override fun cancel(id: String, why: VoiceNotice) = relayCancel(id, why)
+            override fun started() {
+                mutable.update { it.copy(recordingStartedAt = SystemClock.uptimeMillis()) }
+            }
+            override fun ended() = endRecordingAttempt()
+        }
+    )
 
-        /** This capture was seen in the controller's view; only then may a later view end the microphone. */
-        var seen = false
-    }
-    private var relayRecording: RelayRecording? = null
+    /** Which Relay speech generation owns [playback]; null when the stock path does. */
+    private val relaySpeech = RelaySpeechOwner(
+        object : RelaySpeechOwner.Port {
+            override fun start() {
+                stopPlayback()
+                clearWalking()
+                startPlayback(epoch, 16000, null)
+            }
+            override fun offer(pcm: ByteArray) {
+                playback?.offer(pcm)
+            }
+            override fun finish() {
+                playback?.finish()
+            }
+            override fun stop() = stopPlayback()
 
-    /** The controller's speech generation that owns [playback], or null when the stock path does. */
-    private var relaySpeech: Long? = null
+            // Generation-checked in the controller: it only ends that speech.
+            override fun decline(speech: Long) = relay.voiceStopSpeech(speech)
+        }
+    )
     private var relayNoticeSerial = 0L
     private var relayDraftTaken: String? = null
     private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
@@ -217,6 +251,7 @@ class PhoneConversation @JvmOverloads constructor(
             profile = profile,
             page = page,
             draft = previous.draft,
+            relayDraft = previous.relay.text,
             visible = true,
             mediaMuted = mediaMuted(),
             connection = ConnectionState(conversation = ConversationState(reply = previous.reply)),
@@ -287,6 +322,16 @@ class PhoneConversation @JvmOverloads constructor(
         val bounded = value.take(8192)
         saved.getValue(profile.endpoint.url).draft = bounded
         mutable.update { it.copy(draft = bounded) }
+    }
+
+    /** The Relay composer's text field: only ever the Relay draft. */
+    @Synchronized fun relayDraft(value: String) = editRelayDraft { it.edit(value) }
+
+    private fun editRelayDraft(change: (RelayDraft) -> Unit) {
+        val profile = mutable.value.profile ?: return
+        val box = saved.getValue(profile.endpoint.url).relay
+        change(box)
+        mutable.update { it.copy(relayDraft = box.text) }
     }
 
     /** Called only by the reviewed endpoint's Connect control. No discovery enrollment. */
@@ -655,7 +700,8 @@ class PhoneConversation @JvmOverloads constructor(
         )
         relaySession.perform(profile.endpoint.url, relayForeground) {
             it.attachTransport(connection?.relayTransport)
-            if (relayOn) it.voiceSpeaker(relaySpeaker(version), walking.enabled.value)
+            // Walking mode is read at each reply, so a change while connected applies to the next one.
+            if (relayOn) it.voiceSpeaker(relaySpeaker(version)) { walking.enabled.value }
         }
         mutable.update { it.copy(error = notice, sessionVersion = version, relayRequested = false) }
         connection?.connect()
@@ -890,14 +936,14 @@ class PhoneConversation @JvmOverloads constructor(
         if (PhoneRelay.typedRoute(current.relay) == InputRoute.UNAVAILABLE) return
         if (PhoneRelay.typedRoute(current.relay) == InputRoute.RELAY) return sendRelay(current)
         val socket = connection ?: return
-        if (!current.visible || current.sending || current.draft.isBlank() ||
+        val text = PhoneRelay.sendable(current)
+        if (!current.visible || current.sending || text.isBlank() ||
             current.connection.status != ConnectionStatus.PAIRED ||
             current.connection.conversation.busy
         ) {
             return
         }
         val version = epoch
-        val text = current.draft
         mutable.update { it.copy(sending = true, error = "") }
         socket.text(text).whenComplete { accepted, failure ->
             synchronized(this) {
@@ -926,18 +972,14 @@ class PhoneConversation @JvmOverloads constructor(
 
     /** A typed message into the SELECTED Relay conversation: stored first, then written; never the stock chat. */
     private fun sendRelay(current: PhoneConversationState) {
-        if (!current.visible || current.sending || current.draft.isBlank() ||
-            !current.relay.canSend
-        ) {
-            return
-        }
+        val text = PhoneRelay.sendable(current)
+        if (!current.visible || current.sending || text.isBlank() || !current.relay.canSend) return
         val version = epoch
-        val text = current.draft
         mutable.update { it.copy(sending = true, error = "") }
         relay.send(text) { accepted ->
             synchronized(this) {
                 if (active(version)) {
-                    if (accepted && mutable.value.draft == text) draft("")
+                    if (accepted) editRelayDraft { it.sent(text) }
                     mutable.update {
                         it.copy(
                             sending = false,
@@ -976,13 +1018,13 @@ class PhoneConversation @JvmOverloads constructor(
     }
 
     @Synchronized fun finishRecording() {
-        relayRecording?.let { return finishRelayRecording(it) }
+        if (relayHold.release()) return
         endRecordingAttempt()
         if (mutable.value.visible && capture?.finish() != true) connection?.finishRecording()
     }
 
     @Synchronized fun cancelRecording() {
-        relayRecording?.let { return cancelRelayRecording(it, VoiceNotice.NONE) }
+        if (relayHold.cancel()) return
         endRecordingAttempt()
         capture?.stop()
         connection?.cancelRecording()
@@ -992,121 +1034,55 @@ class PhoneConversation @JvmOverloads constructor(
 
     private fun startRelayRecording(current: PhoneConversationState) {
         val profile = current.profile
-        val microphone = capture
-        if (relayRecording != null || recordingRequested || profile == null || microphone == null ||
+        if (relayHold.current != null || recordingRequested || profile == null || capture == null ||
             !current.visible || current.sending
         ) {
-            if (relayRecording == null) endRecordingAttempt()
+            if (relayHold.current == null) endRecordingAttempt()
             return
         }
         stopPlayback() // a new capture stops speech first
-        val recording = RelayRecording(epoch)
-        relayRecording = recording
+        val recording = relayHold.press(epoch) ?: return
         recordingRequested = true
         mutable.update { it.copy(error = "", recordingStartedAt = null, relayLevel = 0f) }
-        relaySession.perform(profile.endpoint.url, relayForeground) { controller ->
+        val delivered = relaySession.perform(profile.endpoint.url, relayForeground) { controller ->
             controller.voicePress { id ->
-                main.post { relayPressAnswered(recording, controller, microphone, id) }
+                main.post {
+                    synchronized(this) {
+                        relayHold.answered(recording, id, active(recording.version))
+                    }
+                }
             }
         }
+        // No session took the press: nothing will answer it.
+        if (!delivered) relayHold.abandon(recording)
     }
 
-    @Synchronized private fun relayPressAnswered(
-        recording: RelayRecording,
-        controller: RelayController,
-        microphone: PcmCapture,
-        id: String?
-    ) {
-        val current =
-            relayRecording === recording && active(recording.version) && !recording.cancelled
-        if (id == null) {
-            if (relayRecording === recording) {
-                relayRecording = null
-                endRecordingAttempt()
-            }
+    /** The controller accepted the press as [id]: the microphone runs; its frames go to the controller only. */
+    private fun startRelayMic(recording: RelayHold.Recording, id: String) {
+        val microphone = capture ?: run {
+            relayHold.cancel(VoiceNotice.MIC_FAILED)
             return
         }
-        if (!current) return controller.voiceCancel(id)
-        recording.capture = id
-        if (recording.released) {
-            // Let go before the press was even accepted: nothing to send.
-            relayRecording = null
-            controller.voiceCancel(id, VoiceNotice.TOO_SHORT)
-            endRecordingAttempt()
-            return
-        }
+        val controller = relay
         val version = recording.version
         microphone.start(
             onFrame = { bytes ->
                 controller.voiceAudio(id, bytes)
                 val level = dev.quantumink.hermesgadget.protocol.pcmLevel(bytes)
                 mutable.update {
-                    if (it.sessionVersion ==
-                        version
-                    ) {
-                        it.copy(relayLevel = level)
-                    } else {
-                        it
-                    }
+                    if (it.sessionVersion == version) it.copy(relayLevel = level) else it
                 }
             },
             onFailure = {
-                main.post {
-                    synchronized(this) {
-                        if (relayRecording ===
-                            recording
-                        ) {
-                            cancelRelayRecording(recording, VoiceNotice.MIC_FAILED)
-                        }
-                    }
-                }
+                main.post { synchronized(this) { relayHold.micFailed(recording) } }
             },
             format = "pcm16",
             onStarted = {
-                main.post {
-                    synchronized(this) {
-                        if (active(version) && relayRecording === recording) {
-                            mutable.update {
-                                it.copy(recordingStartedAt = SystemClock.uptimeMillis())
-                            }
-                            cues.play(Cue.START)
-                        }
-                    }
-                }
+                main.post { synchronized(this) { relayHold.micStarted(recording, active(version)) } }
             },
             // After the last frame: the controller sends `finish` (or discards a too-short one).
             onFinished = { controller.voiceRelease(id) }
         )
-    }
-
-    private fun finishRelayRecording(recording: RelayRecording) {
-        recording.released = true
-        val id = recording.capture
-        if (id == null) {
-            // The press is not accepted yet; its answer cancels it.
-            endRecordingAttempt()
-            return
-        }
-        relayRecording = null
-        if (capture?.finish() == true) {
-            cues.play(Cue.FINISH)
-        } else {
-            capture?.stop()
-            relayCancel(id, VoiceNotice.TOO_SHORT)
-        }
-        endRecordingAttempt()
-    }
-
-    private fun cancelRelayRecording(recording: RelayRecording, why: VoiceNotice) {
-        recording.cancelled = true
-        if (relayRecording === recording) relayRecording = null
-        capture?.stop()
-        val id = recording.capture
-        if (id != null) {
-            relayCancel(id, why)
-            cues.play(Cue.CANCEL)
-        }
-        endRecordingAttempt()
     }
 
     private fun relayCancel(id: String, why: VoiceNotice) {
@@ -1118,31 +1094,13 @@ class PhoneConversation @JvmOverloads constructor(
     @Synchronized private fun relayVoiceChanged(ui: RelayUiState) {
         if (!mutable.value.visible || ui.foregroundSession != relayForeground) return
         val voice = ui.voice
-        val recording = relayRecording
-        val id = recording?.capture
-        if (recording != null && id != null) {
-            if (voice.capture == id) recording.seen = true
-            when (PhoneRelay.micFollow(id, recording.seen, voice)) {
-                PhoneRelay.MicFollow.KEEP -> Unit
-                PhoneRelay.MicFollow.FINISH -> {
-                    // The controller ended the upload itself (its length bound) and sends it: stop listening.
-                    relayRecording = null
-                    capture?.stop()
-                    cues.play(Cue.FINISH)
-                    endRecordingAttempt()
-                }
-                PhoneRelay.MicFollow.CANCEL -> {
-                    relayRecording = null
-                    capture?.stop()
-                    cues.play(Cue.CANCEL)
-                    endRecordingAttempt()
-                }
-            }
-        }
+        relayHold.follow(voice)
+        // The Relay draft belongs to the selected conversation: another selection drops it.
+        ui.selected?.let { selected -> editRelayDraft { it.follow(selected.id) } }
         voice.draft?.let { draft ->
             if (draft.id != relayDraftTaken) {
                 relayDraftTaken = draft.id
-                draft(PhoneRelay.mergeDraft(mutable.value.draft, draft.text))
+                editRelayDraft { it.transcript(draft.text) }
                 mutable.value.profile?.endpoint?.url?.let { endpoint ->
                     relaySession.perform(endpoint, relayForeground) { it.voiceDraftTaken(draft.id) }
                 }
@@ -1156,41 +1114,18 @@ class PhoneConversation @JvmOverloads constructor(
 
     /** Relay server speech of a reply plays through the same playback path as stock voice. Calls arrive on the controller thread. */
     private fun relaySpeaker(version: Long) = object : VoiceSpeaker {
-        override fun begin(speech: Long) {
-            main.post {
-                synchronized(this@PhoneConversation) {
-                    if (!active(version) || relayRecording != null) return@synchronized
-                    stopPlayback()
-                    clearWalking()
-                    relaySpeech = speech
-                    startPlayback(version, 16000, null)
-                }
-            }
+        override fun begin(speech: Long) = onMain {
+            relaySpeech.begin(speech, active(version) && relayHold.current == null)
         }
-        override fun audio(speech: Long, pcm: ByteArray) {
-            main.post {
-                synchronized(this@PhoneConversation) {
-                    if (active(version) && relaySpeech == speech) playback?.offer(pcm)
-                }
-            }
+        override fun audio(speech: Long, pcm: ByteArray) = onMain {
+            relaySpeech.audio(speech, pcm, active(version))
         }
-        override fun end(speech: Long) {
-            main.post {
-                synchronized(this@PhoneConversation) {
-                    if (active(version) && relaySpeech == speech) playback?.finish()
-                }
-            }
-        }
-        override fun stop(speech: Long) {
-            main.post {
-                synchronized(this@PhoneConversation) {
-                    if (relaySpeech == speech) {
-                        relaySpeech = null
-                        stopPlayback()
-                    }
-                }
-            }
-        }
+        override fun end(speech: Long) = onMain { relaySpeech.end(speech, active(version)) }
+        override fun stop(speech: Long) = onMain { relaySpeech.stop(speech) }
+    }
+
+    private fun onMain(block: () -> Unit) {
+        main.post { synchronized(this) { block() } }
     }
 
     /** Permission never auto-starts a stale press; the UI receives a terminal attempt signal. */
@@ -1218,8 +1153,7 @@ class PhoneConversation @JvmOverloads constructor(
     @Synchronized fun stopPlayback() {
         // Invalidate synthesis, interruption, level and drain callbacks before stopping adapters.
         ++playbackVersion
-        relaySpeech?.let { speech ->
-            relaySpeech = null
+        relaySpeech.released()?.let { speech ->
             mutable.value.profile?.endpoint?.url?.let { endpoint ->
                 relaySession.perform(endpoint, relayForeground) { it.voiceStopSpeech(speech) }
             }
@@ -1249,8 +1183,7 @@ class PhoneConversation @JvmOverloads constructor(
         ++epoch // Invalidate observers before stopping adapters or closing the socket.
         recordingToken = null
         recordingRequested = false
-        relayRecording?.cancelled = true
-        relayRecording = null
+        relayHold.drop()
         recordingFeedback?.invalidate()
         recordingFeedback = null
         capture?.stop()
@@ -1364,7 +1297,14 @@ class PhoneConversation @JvmOverloads constructor(
             retention = { days -> run { it.setHistoryRetention(days) } },
             listWake = { run { it.listWakeTargets() } },
             wake = { id -> run { it.wake(id) } },
-            clearVoiceNotes = { run { it.clearVoiceNotes() } }
+            clearVoiceNotes = { run { it.clearVoiceNotes() } },
+            // Stop always reaches the controller, even when the phone never started playing that reply.
+            stopSpeech = { run { it.voiceStopSpeech(null) } },
+            draft = { text ->
+                synchronized(this) {
+                    if (mutable.value.profile?.endpoint?.url == endpoint) relayDraft(text)
+                }
+            }
         )
     }
 

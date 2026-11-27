@@ -65,6 +65,9 @@ internal fun voiceNoticeText(notice: VoiceNotice): String = when (notice) {
     VoiceNotice.BUSY -> "Voice is busy on the server. Try again in a moment."
     VoiceNotice.UPLINK_SLOW -> "The connection couldn't keep up, so the recording was discarded."
     VoiceNotice.PENDING_REVIEW -> "Can't record until earlier voice notes are cleared."
+    VoiceNotice.PENDING_ITEMS -> "Can't record until pending items are reviewed. Nothing was sent."
+    VoiceNotice.RESULT_DELAYED ->
+        "Still waiting for the transcription. Nothing was sent yet; Relay checks again when this conversation reopens."
     VoiceNotice.MIC_FAILED -> "Microphone unavailable. Nothing was sent."
     VoiceNotice.STORAGE -> "Relay could not save the recording first, so nothing was sent."
     VoiceNotice.SPEECH_FAILED -> "The reply couldn't be spoken. It's on screen."
@@ -83,9 +86,9 @@ internal const val VOICE_TYPE_INSTEAD =
     "Voice isn't available for this conversation — type instead."
 
 /**
- * The composer that replaces the stock controls inside a selected Relay conversation. Typing works exactly as before; the
- * microphone appears only when this connection negotiated Relay voice input, and what it records goes only to this
- * conversation.
+ * The composer that replaces the stock controls inside a selected Relay conversation. It edits its own draft
+ * ([PhoneConversationState.relayDraft]), never the stock chat's; the microphone appears only when this connection
+ * negotiated Relay voice input, and what it records goes only to this conversation.
  */
 @Composable
 internal fun RelayComposer(
@@ -166,7 +169,7 @@ internal fun RelayComposer(
             }
         } else {
             OutlinedTextField(
-                state.draft,
+                state.relayDraft,
                 draft,
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("Message to $speaker") },
@@ -189,7 +192,7 @@ internal fun RelayComposer(
             ) {
                 Button(
                     send,
-                    enabled = relay.canSend && !state.sending && state.draft.isNotBlank() &&
+                    enabled = relay.canSend && !state.sending && state.relayDraft.isNotBlank() &&
                         !recording
                 ) { Text("Send") }
                 if (offered) {

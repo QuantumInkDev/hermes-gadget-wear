@@ -60,7 +60,11 @@ internal class RelayActions(
     val retention: (Int) -> Unit = {},
     val listWake: () -> Unit = {},
     val wake: (String) -> Unit = {},
-    val clearVoiceNotes: () -> Unit = {}
+    val clearVoiceNotes: () -> Unit = {},
+    /** Stop of Relay reply speech; always sent, whatever the phone plays. */
+    val stopSpeech: () -> Unit = {},
+    /** The Relay composer's text field (the Relay draft, never the stock one). */
+    val draft: (String) -> Unit = {}
 ) {
     companion object {
         val NONE = RelayActions()

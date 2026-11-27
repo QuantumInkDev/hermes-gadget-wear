@@ -83,12 +83,15 @@ internal class PhoneRelaySession(
         }
     }
 
-    @Synchronized fun perform(endpoint: String, session: Long, action: (RelayController) -> Unit) {
+    /** Runs [action] on the controller only under the current lease; false when it did not run. */
+    @Synchronized fun perform(endpoint: String, session: Long, action: (RelayController) -> Unit): Boolean {
         if (live() && lease == Lease(endpoint, session) &&
             prepared?.endpointUrl == endpoint
         ) {
             action(controller)
+            return true
         }
+        return false
     }
 
     @Synchronized private fun onUi(ui: RelayUiState) {

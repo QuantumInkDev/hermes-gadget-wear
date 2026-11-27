@@ -304,7 +304,7 @@ internal fun ConversationContent(
                         if (state.relay.relayOwnsComposer) {
                             RelayComposer(
                                 state,
-                                draft,
+                                relayActions.draft,
                                 send,
                                 Modifier.heightIn(
                                     max = controlsHeight
@@ -314,7 +314,10 @@ internal fun ConversationContent(
                                     record,
                                     finish,
                                     cancelRecording,
-                                    stopVoice,
+                                    {
+                                        stopVoice()
+                                        relayActions.stopSpeech()
+                                    },
                                     relayActions.clearVoiceNotes
                                 )
                             )
