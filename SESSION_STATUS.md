@@ -1,6 +1,6 @@
 # Session status
 
-Updated 2026-11-27 (11:30 am). Keep this file short: current state, next step, blockers. History lives in git.
+Updated 2026-11-27 (12:30 pm). Keep this file short: current state, next step, blockers. History lives in git.
 
 ## 2026-11-27: phone 0.2.7-beta (20011), Relay hold-to-talk (plan V5) — NOT released
 
@@ -10,9 +10,16 @@ Updated 2026-11-27 (11:30 am). Keep this file short: current state, next step, b
 - Audio goes only to `relay.voice.capture.*` on channel 5 (PCM16), never to the stock chat; records are durable before
   start/finish; only receipt reads after a lost answer; a transcript that can't be auto-sent (reconnect, restore, hide,
   too late) lands in the message box as an unsent draft. Reply speech of a voice turn: server mode only, once, Stop works.
-- Branch `feat/phone-relay-voice` (off `relay/delivery` f6e44ee), not pushed. Tests: protocol 1,020 (22 new), mobile 260 (6 new),
-  client 23, wear 18 unit tests pass; `:mobile:lintDebug` clean. Bundle (upload key, same cert as 0.2.6):
-  `.local/releases/0.2.7-beta/quantum-relay-phone-0.2.7-beta-20011.aab`. Not on Play, not on the phone.
+- Review fixes (commits `5087d3f`, `8b5004d`): a refused `capture.start` stops the mic; a busy/rate-limited `finish` is
+  re-sent, not reported lost, and a never-sealed capture is discarded on the server; leave/select/delete write their
+  discard and speech stop after the scope fence; a profile change resets voice; held frames are paced under the 32 KB
+  uplink bound; Stop always reaches the controller; the Relay composer has its own draft (never the stock chat's;
+  shared text and quick actions still fill the stock draft). The fenced test transport also caught `relay.voice.info`
+  being refused after a reconnect (mic never came back): now asked after the attach fence.
+- Branch `feat/phone-relay-voice` (off `relay/delivery` f6e44ee), not pushed. Tests: protocol 1,035, mobile 273,
+  client 23, wear 18 unit tests pass; `:mobile:lintDebug` 0 errors/0 warnings. Bundle (upload key, same cert as 0.2.6),
+  rebuilt after the fixes: `.local/releases/0.2.7-beta/quantum-relay-phone-0.2.7-beta-20011.aab`
+  (SHA-256 `dc969a52…5071f86`). Not on Play, not on the phone.
 - Server needs, per profile: `enable_relay_conversations` + `enable_relay_voice_input` (and `enable_relay_voice_output`
   plus ffmpeg for reply speech) with the core voice seam installed; otherwise the phone stays typed-only by design.
 - Open: BYOK client-mode Relay speech (wire `SpeechResult` has no TTS `model`, so it would undo the 0.2.6 fix),
