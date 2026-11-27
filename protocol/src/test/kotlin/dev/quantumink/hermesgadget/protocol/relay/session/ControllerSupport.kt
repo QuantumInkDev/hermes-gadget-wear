@@ -27,6 +27,7 @@ import dev.quantumink.hermesgadget.protocol.relay.RelayEncoded
 import dev.quantumink.hermesgadget.protocol.relay.RelayEnvelope
 import dev.quantumink.hermesgadget.protocol.relay.RelayEvent
 import dev.quantumink.hermesgadget.protocol.relay.RelayMethod
+import dev.quantumink.hermesgadget.protocol.relay.RelayRefusal
 import dev.quantumink.hermesgadget.protocol.relay.RelayTransport
 import dev.quantumink.hermesgadget.protocol.relay.RelayVectors
 import dev.quantumink.hermesgadget.protocol.relay.RequestId
@@ -58,6 +59,14 @@ internal class ManualScheduler : RelayScheduler {
     var now = 0L
         private set
 
+    /** Runs after every task: the point at which the real connection thread has written what that task queued. */
+    var afterTask: () -> Unit = {}
+
+    private fun execute(task: Runnable) {
+        task.run()
+        afterTask()
+    }
+
     @Synchronized override fun post(task: Runnable) {
         queue.addLast(task)
     }
@@ -73,7 +82,7 @@ internal class ManualScheduler : RelayScheduler {
     @Synchronized private fun next(): Runnable? = if (queue.isEmpty()) null else queue.removeFirst()
 
     fun runAll() {
-        while (true) (next() ?: return).run()
+        while (true) execute(next() ?: return)
     }
 
     /** Moves virtual time forward, running every timer that falls due (in order) and everything they post. */
@@ -86,7 +95,7 @@ internal class ManualScheduler : RelayScheduler {
                 timers.remove(due)
                 now = maxOf(now, due.at)
             }
-            if (!due.cancelled) due.task.run()
+            if (!due.cancelled) execute(due.task)
             runAll()
         }
         synchronized(this) { now = target }
@@ -181,6 +190,9 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
         val frame: (kotlinx.serialization.json.JsonObject) -> Unit
     ) {
         var answered = false
+
+        /** The connection thread has put it on the wire (see [ScriptedTransport.written]); before that a fence refuses it. */
+        var written = false
         val method: String get() = call.method.wire
         val params: JsonObject get() = paramsOf(call)
     }
@@ -191,6 +203,32 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
     var onSend: (Sent) -> Unit = {}
     var refreshes = 0
     var refreshHandler: ((RelayCallResult<Info>) -> Unit)? = null
+
+    /** Methods refused by a scope fence before they were written: they never reached the server. */
+    val fenced = ArrayList<String>()
+    var fences = 0
+
+    /** The connection thread caught up: everything queued so far is on the wire. */
+    fun written() {
+        for (call in sent) call.written = true
+    }
+
+    /**
+     * The production fence (DirectConnection): the scope moves synchronously on the controller thread, and a call the
+     * controller queued in the SAME task is checked against it on the connection thread later, so it is refused and never
+     * written. (Calls already written are left to the test to answer.)
+     */
+    override fun invalidatePending() {
+        fences++
+        val refused = sent.filter { !it.written && !it.answered }
+        sent.removeAll(refused.toSet())
+        for (call in refused) {
+            fenced.add(call.method)
+            log.add("fenced:" + call.method)
+            call.answered = true
+            call.deliver(RelayCallResult.Refused(RelayRefusal.SCOPE_REPLACED))
+        }
+    }
 
     override fun correlation(): CorrelationId = CorrelationId.of("t$generation-${++counter}")!!
 
@@ -245,6 +283,9 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
     /** What the next uplink write answers. */
     var voiceAnswer: VoiceSend = VoiceSend.SENT
 
+    /** Answers for the next uplink writes, in order, before [voiceAnswer] applies again. */
+    val voiceAnswers = ArrayDeque<VoiceSend>()
+
     override fun openVoice(generation: Long, sink: (ByteArray) -> Unit): Boolean {
         if (generation != this.generation) return false
         log.add("voice:open")
@@ -256,7 +297,7 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
 
     override fun sendVoice(generation: Long, frame: ByteArray): VoiceSend {
         if (generation != voiceGeneration || voiceSink == null) return VoiceSend.CLOSED
-        val answer = voiceAnswer
+        val answer = voiceAnswers.removeFirstOrNull() ?: voiceAnswer
         if (answer == VoiceSend.SENT) {
             log.add("voice:frame")
             voiceFrames.add(frame.copyOf())
@@ -477,7 +518,7 @@ internal class ControllerFixture(
 ) {
     val log = ArrayList<String>().also { store.log = it }
     val scheduler = ManualScheduler()
-    val transport = ScriptedTransport(log)
+    val transport = ScriptedTransport(log).also { scheduler.afterTask = it::written }
     val nanos = AtomicLong(5_000_000_000L)
     val states = ArrayList<RelayUiState>()
     private val entropySeed = AtomicLong(1)

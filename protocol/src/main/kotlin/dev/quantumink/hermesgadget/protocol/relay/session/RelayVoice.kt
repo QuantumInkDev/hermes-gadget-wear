@@ -61,6 +61,12 @@ enum class VoiceNotice {
     /** The local voice record limit is reached until older records are resolved or cleared. */
     PENDING_REVIEW,
 
+    /** The stored Relay state is full of other pending items (turns, deliveries, history): nothing was recorded. */
+    PENDING_ITEMS,
+
+    /** The transcript has not arrived after every receipt read; nothing was sent yet and the next attach reads it again. */
+    RESULT_DELAYED,
+
     /** The microphone failed or permission is missing. */
     MIC_FAILED,
 

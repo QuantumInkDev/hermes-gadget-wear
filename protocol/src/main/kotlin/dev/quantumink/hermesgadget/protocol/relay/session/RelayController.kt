@@ -907,10 +907,17 @@ class RelayController(
         val stream: VoiceStream,
         var uplink: UplinkCapture
     ) {
-        /** Encoded frames recorded before the server accepted `capture.start`, oldest first. */
+        /**
+         * Encoded frames not written yet, oldest first: those recorded before the server accepted `capture.start`, and
+         * any recorded while that backlog still drains (they queue behind it so the order holds).
+         */
         val held = ArrayDeque<ByteArray>()
         var started = false
         var released = false
+
+        /** Paced retries of the backlog while the socket's send queue is full; bounded by [MAX_DRAIN_WAITS]. */
+        var drainWaits = 0
+        var drainTimer: Cancelable? = null
     }
 
     /** Automatic speech of one voice turn of THIS foreground session: asked at most once (plus receipt reads of the same id). */
@@ -927,6 +934,7 @@ class RelayController(
     private var voiceSocket: VoiceSocket? = null
     private var voiceAsked = -1L
     private var voiceAskSerial = -1L
+    private var voiceInfoRetries = 0
     private var liveCapture: LiveCapture? = null
     private var voicePhase = VoicePhase.IDLE
     private var voiceCapture: CaptureKey? = null
@@ -939,7 +947,7 @@ class RelayController(
     private var speaking: Speaking? = null
     private var speechGeneration = 0L
     private var speaker: VoiceSpeaker? = null
-    private var conciseSpeech = false
+    private var conciseSpeech: () -> Boolean = { false }
 
     // -- public API (thread-safe) ------------------------------------------------------------------------------
 
@@ -1184,8 +1192,12 @@ class RelayController(
         publish()
     }
 
-    /** The foreground phone output for Relay server speech, or null when nothing may play. [concise] is walking mode. */
-    fun voiceSpeaker(output: VoiceSpeaker?, concise: Boolean = false) = post {
+    /**
+     * The foreground phone output for Relay server speech, or null when nothing may play. [concise] is walking mode, read
+     * on the controller thread each time a reply is asked to speak (so a change while connected applies to the next one):
+     * it must be thread-safe and cheap.
+     */
+    fun voiceSpeaker(output: VoiceSpeaker?, concise: () -> Boolean = { false }) = post {
         if (output == null || output !== speaker) stopSpeech()
         speaker = output
         conciseSpeech = concise
@@ -2233,13 +2245,16 @@ class RelayController(
     }
 
     private fun continueAfterReady(record: EnrollmentRecord) {
-        askVoiceInfo()
         val intent = record.createIntent
         val selected = record.selectedConversationId
         if (intent == null && selected != null && attachedOnce) {
             attach(selected, refreshListBeforeAttach = true)
+            // After attach's scope fence: queued before it, `relay.voice.info` is refused there, never written, and the
+            // microphone stays off for the whole socket after a reconnect.
+            askVoiceInfo()
             return
         }
+        askVoiceInfo()
         refreshList()
         if (intent != null) sendCreate(intent)
     }
@@ -3183,6 +3198,7 @@ class RelayController(
 
     private fun requireReview() {
         transport?.invalidatePending()
+        voiceReviewRequired()
         listOperation++
         listCursor = null
         listing = false
@@ -3608,18 +3624,20 @@ class RelayController(
             notice = RelayNotice.CONVERSATION_NOT_CONTINUABLE
             return publish()
         }
-        if (record.selectedConversationId != id) {
+        val changed = record.selectedConversationId != id
+        if (changed) {
             if (!commitSection(
                     withRecord(record.copy(selectedConversationId = id))
                 )
             ) {
                 return publish()
             }
-            voiceSelectionChanged()
             transcript.clear()
         }
         attachedOnce = true
         attach(id)
+        // After attach's scope fence: a discard or speech stop written before it would be refused there and never leave.
+        if (changed) voiceSelectionChanged()
         publish()
     }
 
@@ -3773,8 +3791,8 @@ class RelayController(
 
     private fun leaveConversation() {
         cacheReview = null
-        voiceSelectionChanged()
         transport?.invalidatePending()
+        voiceSelectionChanged() // after the fence, so its discard and speech stop are written
         val record = record() ?: return
         val bound = token
         if (bound != null && supports(RelayMethod.CONVERSATION_DETACH) &&
@@ -4633,8 +4651,8 @@ class RelayController(
         val record = record() ?: return
         val selected = owner == namespace() && record.selectedConversationId == target
         if (selected) {
-            voiceSelectionChanged()
             transport?.invalidatePending()
+            voiceSelectionChanged() // after the fence, so its discard and speech stop are written
             pollTimer?.cancel()
             flow++
             token = null
@@ -4707,6 +4725,24 @@ class RelayController(
         voiceAskSerial = serial
         request(VoiceCalls.info()) { result ->
             if (generation != socketGeneration || transport !== link) return@request
+            if (result is RelayCallResult.Refused &&
+                (result.reason == RelayRefusal.SCOPE_REPLACED || busyLocally(result)) &&
+                voiceInfoRetries < timing.maxRetries
+            ) {
+                // Refused locally, not answered (a scope fence of a later attach, or a full queue): asked again, so the
+                // microphone is not lost for the whole socket. This callback already runs after that fence.
+                voiceAsked = -1L
+                voiceInfoRetries++
+                if (busyLocally(result)) {
+                    later(backoff(voiceInfoRetries)) {
+                        askVoiceInfo()
+                        publish()
+                    }
+                } else {
+                    askVoiceInfo()
+                }
+                return@request publish()
+            }
             val answer = (result as? RelayCallResult.Outcome)?.outcome
             val info = (answer as? RelayOutcome.Success)?.value
             if (info == null) {
@@ -4720,6 +4756,7 @@ class RelayController(
                 return@request publish()
             }
             val availability = info.negotiate(VOICE_FORMATS, VOICE_FORMATS)
+            voiceInfoRetries = 0
             if (availability.canCapture &&
                 link.openVoice(generation) { bytes -> post { onVoiceFrame(generation, bytes) } }
             ) {
@@ -4774,8 +4811,15 @@ class RelayController(
         val begun = rt.captures.begin(rt.ledger, rt.authority, bound, at, entropy, voiceShape(rt))
         val key = when (val outcome = begun.result) {
             is BeginOutcome.Began -> outcome.key
-            is BeginOutcome.Backpressure, is BeginOutcome.AggregateTooMany -> {
+            // The voice record bound: ended voice notes hold it until cleared (or 24 h pass).
+            is BeginOutcome.Backpressure -> {
                 voiceFlag(VoiceNotice.PENDING_REVIEW)
+                publish()
+                return null
+            }
+            // The whole stored aggregate is full, mostly of other pending items: clearing voice notes may not help.
+            is BeginOutcome.AggregateTooMany -> {
+                voiceFlag(VoiceNotice.PENDING_ITEMS)
                 publish()
                 return null
             }
@@ -4855,11 +4899,48 @@ class RelayController(
             return publish()
         }
         if (!live.released) voicePhase = VoicePhase.RECORDING
+        drainHeld(live)
+        publish()
+    }
+
+    /**
+     * Writes the held backlog in order, as fast as the socket's send queue takes it. A second held before `start` was
+     * accepted is already above the uplink bound when written at once (50 frames of 645 bytes > 32,000), so a full queue
+     * here waits and tries again instead of discarding: it is the burst, not a connection that cannot keep up. Only a
+     * backlog that stays blocked past [MAX_DRAIN_WAITS] retries ends the capture as slow. The release's `finish` follows
+     * the last held frame, never before it.
+     */
+    private fun drainHeld(live: LiveCapture) {
+        live.drainTimer = null
+        if (liveCapture !== live || !live.started) return
         while (live.held.isNotEmpty()) {
-            if (!writeVoice(live, live.held.removeFirst())) return publish()
+            when (transport?.sendVoice(live.generation, live.held.first()) ?: VoiceSend.CLOSED) {
+                VoiceSend.SENT -> live.held.removeFirst()
+                VoiceSend.BACKPRESSURE -> {
+                    if (++live.drainWaits > MAX_DRAIN_WAITS) {
+                        return endLive(
+                            live,
+                            cancel = true,
+                            notice = VoiceNotice.UPLINK_SLOW,
+                            discard = true
+                        )
+                    }
+                    live.drainTimer = later(VOICE_DRAIN_RETRY_MS) {
+                        drainHeld(live)
+                        publish()
+                    }
+                    return
+                }
+                VoiceSend.CLOSED ->
+                    return endLive(
+                        live,
+                        cancel = false,
+                        notice = VoiceNotice.NOT_SENT,
+                        discard = false
+                    )
+            }
         }
         if (live.released) finishCapture(live)
-        publish()
     }
 
     /** One uplink frame on the live capture's socket generation. Backpressure discards the capture and keeps the socket. */
@@ -4902,8 +4983,9 @@ class RelayController(
         }
         live.uplink = step.capture
         val bytes = frame.encode()
-        if (!live.started) {
-            // Frames before the server accepted `start` would be dropped there: they wait here, in order.
+        if (!live.started || live.held.isNotEmpty()) {
+            // Frames before the server accepted `start` would be dropped there, and frames during the backlog's drain
+            // would overtake it: both wait here, in order, and [drainHeld] writes them.
             live.held.addLast(bytes)
             return
         }
@@ -4914,7 +4996,8 @@ class RelayController(
         if (live.released) return
         live.released = true
         voicePhase = VoicePhase.SENDING
-        if (live.started) finishCapture(live)
+        // With a backlog still draining, `finish` waits for its last frame (see [drainHeld]).
+        if (live.started && live.held.isEmpty()) finishCapture(live)
     }
 
     /** Release: `finishing` is durable BEFORE `capture.finish` is written; a refused snapshot discards instead (design §8.2 step 2). */
@@ -4941,7 +5024,7 @@ class RelayController(
                 notice = when (plan.reason) {
                     CapturePlanRefusal.TOO_SHORT,
                     CapturePlanRefusal.NO_AUDIO -> VoiceNotice.TOO_SHORT
-                    CapturePlanRefusal.SNAPSHOT_TOO_MANY -> VoiceNotice.PENDING_REVIEW
+                    CapturePlanRefusal.SNAPSHOT_TOO_MANY -> VoiceNotice.PENDING_ITEMS
                     else -> VoiceNotice.NOT_SENT
                 },
                 discard = true
@@ -4967,6 +5050,9 @@ class RelayController(
     /** The recording ends locally (cancel, failure, too short) or its audio is gone (lost). Nothing was sealed or billed. */
     private fun endLive(live: LiveCapture, cancel: Boolean, notice: VoiceNotice, discard: Boolean) {
         if (liveCapture === live) liveCapture = null
+        live.drainTimer?.cancel()
+        live.drainTimer = null
+        live.held.clear()
         val rt = runtime
         val at = now()
         if (rt != null && at != null) {
@@ -5021,12 +5107,19 @@ class RelayController(
                     val ended = step.result.ended
                     keepCaptures(rt, forgetPlain(step.ledger, key), step.effects)
                     when {
-                        ended == CaptureEnd.NOT_SEALED -> captureEnded(
-                            key,
-                            VoiceNotice.LOST_NOT_BILLED
-                        )
+                        ended == CaptureEnd.NOT_SEALED -> {
+                            captureEnded(key, VoiceNotice.LOST_NOT_BILLED)
+                            // Never sealed: a capture the server may still hold live is dropped now, so it stops
+                            // answering `busy` to every new press on this socket until its deadline.
+                            sendDiscard(key)
+                        }
                         ended == CaptureEnd.UNKNOWN_OUTCOME ->
                             captureEnded(key, VoiceNotice.UNKNOWN_MAY_BE_BILLED)
+                        // `busy`, `temporarily_unavailable` or `rate_limited` on `finish`: nothing was sealed and the
+                        // server still holds the live capture, so the very same `finish` goes again (bounded). A receipt
+                        // read here would find no row and misreport the recording as lost.
+                        outcome.error.action == RelayErrorAction.RETRY_SAME_REQUEST && finish != null ->
+                            refinish(key, finish)
                         outcome.error.action == RelayErrorAction.RETRY_SAME_REQUEST ->
                             pollCapture(key, backoff(voicePolls[key] ?: 0))
                         // A refused `finish` (e.g. after its deadline): one receipt read settles what the server holds.
@@ -5068,13 +5161,23 @@ class RelayController(
         publish()
     }
 
+    /**
+     * The same `finish` again, after a backoff: it never left (local queue) or the server answered "not now" and still
+     * holds the live capture. Once a row exists the server reads a repeated `finish` as a receipt, so this never seals or
+     * bills twice. Bounded by [MAX_FINISH_RETRIES] (about a minute, the capture's own deadline); then one receipt read
+     * settles what the server holds (no row: lost, and the live capture is discarded).
+     */
     private fun refinish(key: CaptureKey, finish: RelayCall<CaptureResult>) {
         val attempt = (voicePolls[key] ?: 0) + 1
-        if (attempt > MAX_VOICE_POLLS) return captureEnded(key, VoiceNotice.NONE)
+        if (attempt > MAX_FINISH_RETRIES) return pollCapture(key, 0)
         voicePolls[key] = attempt
         later(backoff(attempt)) {
             if (runtime?.captures?.entry(key)?.lifecycle == CaptureLifecycle.FINISHING) {
                 request(finish) { result -> onCaptureAnswer(key, result, finish) }
+            } else {
+                // Settled or forgotten meanwhile: nothing is waited for any more.
+                captureEnded(key, VoiceNotice.NONE)
+                publish()
             }
         }
     }
@@ -5101,9 +5204,8 @@ class RelayController(
     private fun pollCapture(key: CaptureKey, delayMs: Long) {
         val attempt = (voicePolls[key] ?: 0) + 1
         if (attempt > MAX_VOICE_POLLS) {
-            voicePolls.remove(key)
-            if (voiceCapture == key) voiceIdle()
-            return
+            // Still not settled: the record keeps waiting and the next attach reads it again. The user is told so.
+            return captureEnded(key, VoiceNotice.RESULT_DELAYED)
         }
         voicePolls[key] = attempt
         val read = {
@@ -5313,13 +5415,33 @@ class RelayController(
         maybeSpeak()
     }
 
-    /** Selection change, leave or deletion: a recording is cancelled; speech of the old conversation stops; drafts stay put. */
+    /**
+     * Selection change, leave or deletion: a recording is cancelled (and discarded on the server), speech of the old
+     * conversation stops, and an untaken draft of it is dropped. Call it AFTER the caller's scope fence
+     * (`invalidatePending`): a discard or `speak.stop` written before the fence is refused by it and never leaves.
+     */
     private fun voiceSelectionChanged() {
         liveCapture?.let {
             endLive(it, cancel = true, notice = VoiceNotice.NONE, discard = it.started)
         }
         stopSpeech()
         voiceDraft = null
+        voiceIdle()
+    }
+
+    /**
+     * The profile changed (review required): every reply to a voice call in flight is dropped from here on, so the live
+     * recording ends unsent, receipt reads stop and speech stops. Records stay; the attach after the review reads their
+     * receipts again (which it skips for any capture still listed in [voicePolls]). Nothing new is recorded or submitted
+     * to the changed profile; the server drops its live capture with the binding.
+     */
+    private fun voiceReviewRequired() {
+        liveCapture?.let {
+            endLive(it, cancel = false, notice = VoiceNotice.NOT_SENT, discard = false)
+        }
+        voicePolls.clear()
+        liveSpeeches.clear()
+        stopSpeech()
         voiceIdle()
     }
 
@@ -5335,6 +5457,7 @@ class RelayController(
         spoken?.let { speaker?.stop(it.generation) }
         voiceSocket = null
         voiceAsked = -1L
+        voiceInfoRetries = 0
         voicePolls.clear()
         transport?.closeVoice()
         if (!attachAgain) liveSpeeches.clear()
@@ -5426,7 +5549,7 @@ class RelayController(
                 id,
                 live.turn.requestId,
                 null,
-                if (conciseSpeech) SpeechStyle.CONCISE else SpeechStyle.FULL,
+                if (conciseSpeech()) SpeechStyle.CONCISE else SpeechStyle.FULL,
                 SpeechDelivery.Server(CaptureFormat.PCM16)
             )
         )
@@ -5807,6 +5930,16 @@ class RelayController(
 
         /** Receipt reads of one capture before the next attach reads again (each long-polls up to the wait below). */
         const val MAX_VOICE_POLLS = 30
+
+        /**
+         * Writes of one `finish` answered "not now" (or refused locally) before a receipt read settles it: with the
+         * backoff (2, 4, 8, 16, 30 s) that is about the server's 70 s capture deadline.
+         */
+        const val MAX_FINISH_RETRIES = 5
+
+        /** The held backlog waits this long per full send queue, at most [MAX_DRAIN_WAITS] times (3 s blocked). */
+        const val VOICE_DRAIN_RETRY_MS = 20L
+        const val MAX_DRAIN_WAITS = 150
         const val VOICE_WAIT_MARGIN_MS = 5_000L
         const val MAX_LIVE_SPEECHES = 8
         const val MAX_SPEAK_ATTEMPTS = 6

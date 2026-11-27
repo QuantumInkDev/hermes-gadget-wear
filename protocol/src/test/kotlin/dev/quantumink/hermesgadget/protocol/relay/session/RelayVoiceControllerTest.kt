@@ -651,6 +651,316 @@ class RelayVoiceControllerTest {
         assertEquals("stop:" + spoken.log.first().substringAfter("begin:"), spoken.log.last())
     }
 
+    // -- review fixes (0.2.7-beta) -----------------------------------------------------------------------------
+
+    /** Press, start accepted, 13 frames, release: `finish` is outstanding. */
+    private fun recordAndRelease(fx: ControllerFixture): String {
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 13)
+        fx.controller.voiceRelease(capture)
+        fx.run()
+        return capture
+    }
+
+    @Test fun aFinishAnsweredNotNowIsWrittenAgainUnchangedAndNeverReportedLost() {
+        for (code in listOf("busy", "temporarily_unavailable", "rate_limited")) {
+            val fx = voiceReady()
+            recordAndRelease(fx)
+            val first = fx.transport.next("relay.voice.capture.finish")
+            fx.transport.fail(first, code)
+            fx.run()
+            // The server still holds the live capture: no receipt read (it would find no row and say "lost").
+            assertTrue(code, fx.frames("relay.voice.capture.result").isEmpty())
+            assertEquals(code, VoicePhase.SENDING, fx.ui.voice.phase)
+            assertEquals(code, VoiceNotice.NONE, fx.ui.voice.notice)
+            fx.advanceTime(5_000)
+            val second = fx.transport.next("relay.voice.capture.finish")
+            assertEquals(code, first.params, second.params)
+            answerCapture(
+                fx,
+                "relay.voice.capture.finish",
+                "v4-input-uplink-pcm.json",
+                "uplink-pcm/finish-ok-queued"
+            )
+            answerCapture(
+                fx,
+                "relay.voice.capture.result",
+                "v4-input-result-terminal.json",
+                "result/ok-ok"
+            )
+            assertEquals(code, 1, fx.frames("relay.turn.submit").size)
+            assertEquals(code, 1, fx.frames("relay.voice.capture.start").size)
+        }
+    }
+
+    @Test fun aFinishThatStaysBusyIsSettledByOneReceiptReadAndTheServerCaptureIsDiscarded() {
+        val fx = voiceReady()
+        recordAndRelease(fx)
+        // The first write and five bounded retries (2, 4, 8, 16, 30 s: about the capture's 70 s deadline).
+        repeat(6) { n ->
+            fx.transport.fail(fx.transport.next("relay.voice.capture.finish"), "busy")
+            fx.run()
+            if (n < 5) {
+                assertTrue(fx.frames("relay.voice.capture.result").isEmpty())
+                fx.advanceTime(30_000)
+            }
+        }
+        assertEquals(6, fx.frames("relay.voice.capture.finish").size)
+        // Then ONE receipt read settles it: no row means nothing was sealed or billed.
+        fx.answerError("relay.voice.capture.result", "not_found")
+        assertEquals(VoiceNotice.LOST_NOT_BILLED, fx.ui.voice.notice)
+        // The capture the server may still hold is dropped, so the next press is not answered `busy` until it expires.
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+        assertTrue(fx.transport.fenced.isEmpty())
+        assertTrue(fx.store.reread().snapshot.captures.records.isEmpty())
+        assertTrue(fx.ui.micAvailable)
+        assertTrue(fx.frames("relay.turn.submit").isEmpty())
+    }
+
+    @Test fun aReceiptReadThatFindsNoRowDiscardsWhatTheServerMayStillHold() {
+        val fx = voiceReady()
+        recordAndSeal(fx)
+        fx.answerError("relay.voice.capture.result", "not_found")
+        assertEquals(VoiceNotice.LOST_NOT_BILLED, fx.ui.voice.notice)
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+    }
+
+    @Test fun aProfileChangeWhileTranscribingResetsVoiceAndTheMicrophoneWorksAfterTheReview() {
+        val fx = voiceReady()
+        recordAndSeal(fx)
+        assertEquals(VoicePhase.TRANSCRIBING, fx.ui.voice.phase)
+        // Another call learns that the profile changed while the receipt read is outstanding.
+        fx.advanceTime(10_000)
+        fx.answerError("relay.events.read", "profile_changed")
+        assertEquals(RelayPhase.REVIEW_REQUIRED, fx.ui.phase)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertNull(fx.ui.voice.capture)
+        // Nothing was claimed: the record still waits for its receipt.
+        assertEquals(
+            CaptureLifecycle.AWAITING_RESULT.name,
+            fx.store.reread().snapshot.captures.records.single().state
+        )
+        // The review: the changed profile is negotiated again and accepted; voice is asked again on this socket.
+        fx.ready(Dto.info(Dto.ALL_METHODS + inputMethods, profile = Dto.otherProfile))
+        fx.controller.acceptReview()
+        fx.run()
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
+        fx.listAnd(Dto.summary())
+        fx.controller.select(Dto.conversation.value)
+        fx.run()
+        fx.attachTo(Dto.binding(2))
+        assertEquals(RelayPhase.SELECTED, fx.ui.phase)
+        assertTrue(fx.ui.micAvailable)
+        press(fx)
+        assertEquals(VoicePhase.STARTING, fx.ui.voice.phase)
+    }
+
+    @Test fun aProfileChangeWhileRecordingStopsItUnsentAndSendsNothingToTheChangedProfile() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 5)
+        fx.advanceTime(10_000)
+        fx.answerError("relay.events.read", "profile_changed")
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertEquals(VoiceNotice.NOT_SENT, fx.ui.voice.notice)
+        assertTrue(fx.store.reread().snapshot.captures.records.isEmpty())
+        val frames = fx.transport.voiceFrames.size
+        audio(fx, capture, 5, from = 5)
+        fx.controller.voiceRelease(capture)
+        fx.run()
+        assertEquals(frames, fx.transport.voiceFrames.size)
+        assertTrue(fx.frames("relay.voice.capture.finish").isEmpty())
+        assertTrue(fx.frames("relay.voice.capture.discard").isEmpty())
+    }
+
+    @Test fun leavingWhileRecordingDiscardsAfterTheFenceSoTheDiscardIsWritten() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 5)
+        val fences = fx.transport.fences
+        fx.controller.leave()
+        fx.run()
+        assertTrue(fx.transport.fences > fences)
+        assertEquals(listOf<String>(), fx.transport.fenced)
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertTrue(fx.store.reread().snapshot.captures.records.isEmpty())
+    }
+
+    @Test fun selectingAnotherConversationWhileRecordingDiscardsAfterTheAttachFence() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 5)
+        fx.controller.select(Dto.otherConversation.value)
+        fx.run()
+        assertEquals(listOf<String>(), fx.transport.fenced)
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+        assertEquals(1, fx.transport.open("relay.conversation.attach").size)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+    }
+
+    @Test fun aDeletedConversationWhileRecordingDiscardsAfterTheFence() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        answerStart(fx)
+        audio(fx, capture, 5)
+        fx.advanceTime(10_000)
+        val binding = Dto.binding(1)
+        fx.answer(
+            "relay.events.read",
+            Dto.events(
+                binding,
+                Dto.event(
+                    1,
+                    binding,
+                    dev.quantumink.hermesgadget.protocol.relay.EventPayload.ConversationChanged(
+                        dev.quantumink.hermesgadget.protocol.relay.ConversationSummary(
+                            Dto.conversation,
+                            null,
+                            2,
+                            false,
+                            Dto.SERVER_TIME,
+                            false
+                        ),
+                        true
+                    )
+                )
+            ).toWire()
+        )
+        assertEquals(listOf<String>(), fx.transport.fenced)
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertNull(fx.ui.selected)
+    }
+
+    @Test fun leavingWhileSpeakingWritesTheSpeechStop() {
+        val fx = voiceReady(output = true)
+        val spoken = Spoken()
+        fx.controller.voiceSpeaker(spoken)
+        speakingVoiceTurn(fx)
+        fx.controller.leave()
+        fx.run()
+        assertEquals(listOf<String>(), fx.transport.fenced)
+        assertEquals(1, fx.frames("relay.voice.speak.stop").size)
+        assertFalse(fx.ui.voice.speaking)
+        assertEquals("stop:" + spoken.log.first().substringAfter("begin:"), spoken.log.last())
+    }
+
+    @Test fun reconnectingIntoTheSelectedConversationOffersVoiceAgain() {
+        val fx = voiceReady()
+        fx.disconnect()
+        fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods))
+        // `relay.voice.info` is written after the attach's fence, not refused by it.
+        assertFalse("relay.voice.info" in fx.transport.fenced)
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
+        fx.listAnd(Dto.summary())
+        fx.attachTo(Dto.binding(2))
+        assertEquals(2, fx.transport.voiceOpens)
+        assertTrue(fx.ui.voice.offered)
+        assertTrue(fx.ui.micAvailable)
+    }
+
+    @Test fun voiceInfoRefusedByALaterFenceIsAskedAgain() {
+        val fx = ControllerFixture()
+        fx.enable()
+        fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods))
+        val first = fx.transport.next("relay.voice.info")
+        first.answered = true
+        first.deliver(RelayCallResult.Refused(RelayRefusal.SCOPE_REPLACED))
+        fx.run()
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
+        assertEquals(2, fx.frames("relay.voice.info").size)
+        assertEquals(1, fx.transport.voiceOpens)
+    }
+
+    @Test fun aSecondHeldBeforeStartIsPacedOutAndFinishFollowsTheLastHeldFrame() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        // 1.2 s recorded before the server accepted the capture: 60 frames of 645 bytes, above the 32,000-byte bound at once.
+        audio(fx, capture, 60)
+        assertTrue(fx.transport.voiceFrames.isEmpty())
+        repeat(50) { fx.transport.voiceAnswers.addLast(VoiceSend.SENT) }
+        fx.transport.voiceAnswers.addLast(VoiceSend.BACKPRESSURE)
+        answerStart(fx)
+        assertEquals(50, fx.transport.voiceFrames.size)
+        assertEquals(VoicePhase.RECORDING, fx.ui.voice.phase)
+        assertEquals(VoiceNotice.NONE, fx.ui.voice.notice)
+        // Live frames queue behind the backlog; a release waits for its last frame before `finish`.
+        audio(fx, capture, 2, from = 60)
+        fx.controller.voiceRelease(capture)
+        fx.run()
+        assertTrue(fx.frames("relay.voice.capture.finish").isEmpty())
+        fx.advanceTime(20)
+        assertEquals(62, fx.transport.voiceFrames.size)
+        val seqs = fx.transport.voiceFrames.map {
+            (it[2].toInt() and 255) or ((it[3].toInt() and 255) shl 8)
+        }
+        assertEquals((0 until 62).toList(), seqs)
+        val finish = fx.transport.next("relay.voice.capture.finish")
+        assertEquals(62, finish.params["frames"]!!.jsonPrimitive.int)
+        assertTrue(fx.frames("relay.voice.capture.discard").isEmpty())
+    }
+
+    @Test fun aBacklogThatNeverDrainsEndsAsSlowAfterItsBound() {
+        val fx = voiceReady()
+        val capture = press(fx)
+        audio(fx, capture, 5)
+        fx.transport.voiceAnswer = VoiceSend.BACKPRESSURE
+        answerStart(fx)
+        assertEquals(VoiceNotice.NONE, fx.ui.voice.notice)
+        fx.advanceTime(2_000)
+        assertEquals(VoicePhase.RECORDING, fx.ui.voice.phase)
+        fx.advanceTime(1_100)
+        assertEquals(VoiceNotice.UPLINK_SLOW, fx.ui.voice.notice)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertEquals(1, fx.frames("relay.voice.capture.discard").size)
+        assertTrue(fx.frames("relay.voice.capture.finish").isEmpty())
+    }
+
+    @Test fun receiptReadsThatNeverSettleEndWithANoticeAndTheRecordKeepsWaiting() {
+        val fx = voiceReady()
+        recordAndSeal(fx)
+        var reads = 0
+        while (fx.transport.open("relay.voice.capture.result").isNotEmpty() && reads < 40) {
+            fx.transport.timeout(fx.transport.next("relay.voice.capture.result"))
+            fx.run()
+            fx.advanceTime(30_000)
+            reads++
+        }
+        assertEquals(30, reads)
+        assertEquals(VoiceNotice.RESULT_DELAYED, fx.ui.voice.notice)
+        assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
+        assertEquals(
+            CaptureLifecycle.AWAITING_RESULT.name,
+            fx.store.reread().snapshot.captures.records.single().state
+        )
+        assertTrue(fx.frames("relay.voice.capture.discard").isEmpty())
+    }
+
+    @Test fun walkingModeChangedWhileConnectedAppliesToTheNextReply() {
+        val fx = voiceReady(output = true)
+        var walking = false
+        fx.controller.voiceSpeaker(Spoken()) { walking }
+        fx.run()
+        walking = true
+        settleVoiceTurn(fx)
+        val speak = fx.transport.next("relay.voice.speak")
+        assertEquals("concise", speak.params["style"]!!.jsonPrimitive.content)
+    }
+
     private fun settleVoiceTurn(fx: ControllerFixture) {
         recordAndSeal(fx)
         answerCapture(
