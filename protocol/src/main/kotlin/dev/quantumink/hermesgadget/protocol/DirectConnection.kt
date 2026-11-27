@@ -544,6 +544,7 @@ class DirectConnection(
                     val id = message.string("id").orEmpty()
                     val text = message.string("text").orEmpty()
                     val voice = message.string("voice").orEmpty()
+                    val model = ClientSpeech.model(message.string("model"))
                     if (clientSpeech && conversation.acceptsSpeech(message) &&
                         runCatching {
                             SpeechRequest(
@@ -556,7 +557,7 @@ class DirectConnection(
                         }.isSuccess && spoken.add(id)
                     ) {
                         while (spoken.size > 64) spoken.remove(spoken.first())
-                        effects(listOf(ConversationEffect.ClientSpeak(id, text, voice)))
+                        effects(listOf(ConversationEffect.ClientSpeak(id, text, voice, model)))
                     }
                 } else if (petEnabled &&
                     message.type in setOf("pet.manifest", "asset.start", "asset.end", "asset.abort")

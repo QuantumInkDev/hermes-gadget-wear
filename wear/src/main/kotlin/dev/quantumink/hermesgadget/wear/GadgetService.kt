@@ -1263,7 +1263,8 @@ class GadgetService : Service() {
                                     val reply = WalkingReply(
                                         effect.id,
                                         effect.voice,
-                                        WalkingSpeech.parts(effect.text)
+                                        WalkingSpeech.parts(effect.text),
+                                        effect.model
                                     )
                                     walkingReply = reply
                                     reply.next().also { publishWalking() }
@@ -1281,7 +1282,8 @@ class GadgetService : Service() {
                                     speechEngine,
                                     part.first,
                                     part.second,
-                                    part.third
+                                    part.third,
+                                    effect.model
                                 )
                             }
                         }
@@ -1444,7 +1446,8 @@ class GadgetService : Service() {
         engine: WatchSpeech,
         id: String,
         text: String,
-        voice: String
+        voice: String,
+        model: String
     ) {
         synchronized(mediaLock) {
             if (version != epoch.get()) return
@@ -1454,6 +1457,7 @@ class GadgetService : Service() {
             id,
             text,
             voice,
+            model,
             { header ->
                 synchronized(mediaLock) {
                     if (version == epoch.get()) {
@@ -1558,13 +1562,13 @@ class GadgetService : Service() {
             return
         }
         val version = epoch.get()
-        val (part, voice) = synchronized(mediaLock) {
+        val (part, reply) = synchronized(mediaLock) {
             val reply = walkingReply ?: return
             val part = reply.next() ?: return
             publishWalking()
-            part to reply.voice
+            part to reply
         }
-        speakClient(version, engine, part.first, part.second, voice)
+        speakClient(version, engine, part.first, part.second, reply.voice, reply.model)
     }
 
     private fun availableActions(): Set<String> = buildSet {

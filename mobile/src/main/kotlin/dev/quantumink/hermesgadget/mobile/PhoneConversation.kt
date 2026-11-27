@@ -533,14 +533,22 @@ class PhoneConversation @JvmOverloads constructor(
                             if (!mutable.value.connection.clientSpeech) return@synchronized
                             if (!walking.enabled.value) {
                                 walkingReply = null
-                                speakClient(version, profile, effect.id, effect.text, effect.voice)
+                                speakClient(
+                                    version,
+                                    profile,
+                                    effect.id,
+                                    effect.text,
+                                    effect.voice,
+                                    effect.model
+                                )
                                 return@synchronized
                             }
                             // Walking speaks a short extract; the full reply text stays on screen.
                             val reply = WalkingReply(
                                 effect.id,
                                 effect.voice,
-                                WalkingSpeech.parts(effect.text)
+                                WalkingSpeech.parts(effect.text),
+                                effect.model
                             )
                             walkingReply = reply
                             val part = reply.next()
@@ -548,7 +556,14 @@ class PhoneConversation @JvmOverloads constructor(
                                 stopPlayback()
                                 notice("Nothing to read aloud. The full answer is on screen.")
                             } else {
-                                speakClient(version, profile, part.first, part.second, reply.voice)
+                                speakClient(
+                                    version,
+                                    profile,
+                                    part.first,
+                                    part.second,
+                                    reply.voice,
+                                    reply.model
+                                )
                             }
                             publishWalking()
                         }
@@ -627,7 +642,8 @@ class PhoneConversation @JvmOverloads constructor(
         profile: EndpointProfile,
         id: String,
         text: String,
-        voice: String
+        voice: String,
+        model: String
     ) {
         val engine = speech ?: PhoneClientSpeech(speechApi()).also { speech = it }
         stopPlayback()
@@ -637,7 +653,8 @@ class PhoneConversation @JvmOverloads constructor(
             id,
             text,
             voice,
-            mutable.value.connection.conversation.speakerFormat
+            mutable.value.connection.conversation.speakerFormat,
+            model
         )
         fun live() = active(version) && playbackVersion == stream
         val accepted = engine.speak(
@@ -800,7 +817,7 @@ class PhoneConversation @JvmOverloads constructor(
             return
         }
         val part = reply.next() ?: return
-        speakClient(epoch, profile, part.first, part.second, reply.voice)
+        speakClient(epoch, profile, part.first, part.second, reply.voice, reply.model)
         publishWalking()
     }
 

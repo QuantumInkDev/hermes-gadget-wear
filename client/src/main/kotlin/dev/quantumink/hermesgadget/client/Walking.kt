@@ -133,7 +133,12 @@ object WalkingSpeech {
 }
 
 /** Spoken progress through one current client-speech reply. Callers own its lifetime. */
-class WalkingReply(private val id: String, val voice: String, private val parts: List<String>) {
+class WalkingReply(
+    private val id: String,
+    val voice: String,
+    private val parts: List<String>,
+    val model: String = ""
+) {
     private var next = 0
     val hasMore: Boolean get() = next < parts.size
 

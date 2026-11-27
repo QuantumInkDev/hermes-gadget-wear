@@ -1,6 +1,21 @@
 # Session status
 
-Updated 2026-11-26 (12:30 pm). Keep this file short: current state, next step, blockers. History lives in git.
+Updated 2026-11-26 (7:45 pm). Keep this file short: current state, next step, blockers. History lives in git.
+
+## 2026-11-26 (evening): phone 0.2.6-beta (20010), wrong voice on the phone — NOT released
+
+- Symptom: a phone chat with critic (Akuma) spoke in the wrong voice; the watch and the Silver board were right.
+- Cause: phone client speech used the right voice id but always `eleven_v3` (the 11/3 Kitana fix, `a2504f3`).
+  The watch and the board play server speech, rendered with the profile's `tts.elevenlabs.model_id`, and
+  eight m5 profiles (critic among them) set none, so the core default `eleven_multilingual_v2`. ElevenLabs
+  usage for 11/26 shows Akuma's voice on `eleven_v3` at 7 pm (phone) and on `eleven_multilingual_v2` at 9 am
+  (watch). It surfaced now because 0.2.5 made the phone's own chat usable.
+- Fix (branch `fix/phone-speech-profile-model`): `tts.speak` may carry `model`; the phone renders the server's
+  voice with it, and keeps `eleven_v3` when there is none or the voice was chosen on the phone. It needs the
+  plugin side too: `hermes-gadget-sdk` branch `fix/phone-voice-model-20261126` (not deployed).
+- Tests: protocol 998, client 23, mobile 254 unit tests pass. Bundle (upload key):
+  `.local/releases/0.2.6-beta/quantum-relay-phone-0.2.6-beta-20010.aab`. Not on Play, not on the phone.
+- Watch: source carries the model through `tts.request`, no new watch build (it uses server voice).
 
 ## 2026-11-26: phone 0.2.5-beta (20008), hold-to-talk
 

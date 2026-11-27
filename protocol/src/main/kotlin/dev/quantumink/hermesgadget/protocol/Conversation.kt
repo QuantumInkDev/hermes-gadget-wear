@@ -79,7 +79,13 @@ sealed interface ConversationEffect {
         val bytes = bytes.copyOf()
         override fun toString(): String = "PlaybackData(redacted)"
     }
-    class ClientSpeak(val id: String, val text: String, val voice: String) : ConversationEffect {
+    class ClientSpeak(
+        val id: String,
+        val text: String,
+        val voice: String,
+        /** The model the server renders [voice] with, so client speech sounds like server speech. */
+        val model: String = ""
+    ) : ConversationEffect {
         override fun toString(): String = "ClientSpeak(redacted)"
     }
     data class PetCue(val mode: String) : ConversationEffect

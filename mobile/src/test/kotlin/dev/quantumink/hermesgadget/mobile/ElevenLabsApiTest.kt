@@ -69,6 +69,39 @@ class ElevenLabsApiTest {
         assertArrayEquals(pcm, received.toByteArray())
     }
 
+    /** The same voice id is a different speaker on another model: the phone must match the server. */
+    @Test fun theServersVoiceIsRenderedWithTheServersModel() = fixture { server, api ->
+        fun modelSent(settings: SpeechSettings, request: SpeechRequest): String {
+            server.enqueue(
+                MockResponse().setHeader("Content-Type", "audio/pcm")
+                    .setBody(Buffer().write(ByteArray(640)))
+            )
+            api.stream(settings, request, ByteArrayOutputStream(), {})
+            return Regex(""""model_id":"([^"]*)"""").find(server.takeRequest().body.readUtf8())
+                ?.groupValues?.get(1).orEmpty()
+        }
+        fun hinted(model: String, voice: String = "syntheticVoice") = SpeechRequest(
+            ClientSpeech.endpointId(Endpoint.parse("wss://example.invalid/gadget")),
+            "synthetic-request",
+            "An original synthetic reply.",
+            voice,
+            "pcm16",
+            model
+        )
+        val server = SpeechSettings(SpeechMode.SHARED, "synthetic-key", "")
+        assertEquals("eleven_multilingual_v2", modelSent(server, hinted("eleven_multilingual_v2")))
+        assertEquals("eleven_v3", modelSent(server, hinted("eleven_v3")))
+        assertEquals("An older server names no model", "eleven_v3", modelSent(server, hinted("")))
+        assertEquals(
+            "A voice chosen on this phone is not the server's voice, so not the server's model",
+            "eleven_v3",
+            modelSent(
+                SpeechSettings(SpeechMode.SHARED, "synthetic-key", "phoneVoice"),
+                hinted("eleven_multilingual_v2")
+            )
+        )
+    }
+
     @Test fun invalidPcmCannotStartPlayback() = fixture { server, api ->
         for (bytes in listOf(byteArrayOf(), byteArrayOf(1))) {
             server.enqueue(

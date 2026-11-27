@@ -29,6 +29,9 @@ interface SpeechSink {
 class SpeechFailure(message: String) : Exception(message)
 data class SpeechQuota(val remaining: Long?)
 
+/** Client speech with no server model: renders Voice Design voices as designed. */
+private const val DEFAULT_MODEL = "eleven_v3"
+
 /** Fixed production HTTPS origin; test-only injection allows isolated TLS fixtures. No logging or retries. */
 class ElevenLabsApi internal constructor(
     private val origin: HttpUrl = "https://api.elevenlabs.io/".toHttpUrl(),
@@ -107,6 +110,13 @@ class ElevenLabsApi internal constructor(
         )
     }
 
+    internal fun speechModel(settings: SpeechSettings, request: SpeechRequest): String =
+        if (settings.voice.isEmpty() && request.voice.isNotEmpty()) {
+            request.model.ifEmpty { DEFAULT_MODEL }
+        } else {
+            DEFAULT_MODEL
+        }
+
     fun stream(
         settings: SpeechSettings,
         request: SpeechRequest,
@@ -137,9 +147,12 @@ class ElevenLabsApi internal constructor(
         val json =
             buildJsonObject {
                 put("text", request.text)
+                // The same voice id is a different speaker on another model, so the server's own voice
+                // is rendered with the model the server names (what the watch and the board play).
+                // Without one, or for a voice chosen on this phone:
                 // eleven_v3 renders Voice Design voices as designed; multilingual_v2 made them sound
                 // like a different speaker (Kitana came out as an older British woman).
-                put("model_id", "eleven_v3")
+                put("model_id", speechModel(settings, request))
             }
         val call = client.newCall(
             Request.Builder().url(url).header("xi-api-key", settings.key)

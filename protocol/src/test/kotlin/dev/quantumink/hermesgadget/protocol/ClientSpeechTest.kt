@@ -74,6 +74,31 @@ class ClientSpeechTest {
         val decoded = ClientSpeech.request(ByteArrayInputStream(encoded.toByteArray()))
         assertEquals(request.text, decoded.text)
         assertEquals(request.endpointId, decoded.endpointId)
+        assertEquals("No model named: none invented", "", decoded.model)
+        assertFalse(encoded.toString(Charsets.UTF_8).contains("model"))
+        val modelled = ByteArrayOutputStream()
+        ClientSpeech.request(
+            modelled,
+            SpeechRequest(
+                endpoint,
+                "id",
+                "Text",
+                "syntheticVoice",
+                "pcm16",
+                "eleven_multilingual_v2"
+            )
+        )
+        assertEquals(
+            "eleven_multilingual_v2",
+            ClientSpeech.request(ByteArrayInputStream(modelled.toByteArray())).model
+        )
+        assertEquals("eleven_flash_v2.5", ClientSpeech.model("eleven_flash_v2.5"))
+        for (bad in listOf(null, "", "a/b", "has space", "x".repeat(65))) {
+            assertEquals("A malformed hint is dropped, never an error", "", ClientSpeech.model(bad))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SpeechRequest(endpoint, "id", "Text", "syntheticVoice", "pcm16", "bad/model")
+        }
         assertFalse(encoded.toString(Charsets.UTF_8).contains("api_key"))
         val audio = ByteArrayOutputStream()
         ClientSpeech.start(audio, "pcm16")

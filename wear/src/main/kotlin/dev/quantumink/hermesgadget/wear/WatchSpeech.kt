@@ -34,6 +34,7 @@ class WatchSpeech(
         id: String,
         text: String,
         voice: String,
+        model: String,
         start: (ByteArray?) -> Unit,
         data: (ByteArray) -> Unit,
         finish: () -> Unit,
@@ -80,7 +81,14 @@ class WatchSpeech(
                     val format = if (opus) "opus" else "pcm16"
                     ClientSpeech.request(
                         output,
-                        SpeechRequest(ClientSpeech.endpointId(endpoint), id, text, voice, format)
+                        SpeechRequest(
+                            ClientSpeech.endpointId(endpoint),
+                            id,
+                            text,
+                            voice,
+                            format,
+                            model
+                        )
                     )
                     ClientSpeech.receive(input, format, { deliver(version) { start(it) } }, {
                         check(version == epoch.get() && !closed.get())

@@ -14,7 +14,9 @@ class SpeechRequest(
     val id: String,
     val text: String,
     val voice: String,
-    val format: String
+    val format: String,
+    /** The TTS model the server renders [voice] with; empty when it named none. */
+    val model: String = ""
 ) {
     init {
         require(
@@ -25,6 +27,7 @@ class SpeechRequest(
                 format in setOf("pcm16", "opus")
         )
         require(voice.isEmpty() || voice.matches(Regex("[a-zA-Z0-9_-]{1,128}")))
+        require(model.isEmpty() || model == ClientSpeech.model(model))
     }
     override fun toString(): String = "SpeechRequest(redacted)"
 }
@@ -32,6 +35,10 @@ class SpeechRequest(
 object ClientSpeech {
     const val CHANNEL_PATH = "/hermes/tts/audio/v1"
     const val SETTINGS_PATH = "/hermes/tts/config/v1/"
+
+    /** A wire model hint, or empty when absent or malformed: a bad hint never blocks speech. */
+    fun model(value: String?): String =
+        value?.takeIf { it.matches(Regex("[a-zA-Z0-9_.-]{1,64}")) }.orEmpty()
     fun endpointId(endpoint: Endpoint): String = MessageDigest.getInstance("SHA-256")
         .digest(endpoint.url.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -62,6 +69,7 @@ object ClientSpeech {
                 put("text", request.text)
                 put("voice", request.voice)
                 put("format", request.format)
+                if (request.model.isNotEmpty()) put("model", request.model)
             }
         )
     )
@@ -73,7 +81,8 @@ object ClientSpeech {
             requireNotNull(message.string("id")),
             requireNotNull(message.string("text")),
             message.string("voice").orEmpty(),
-            requireNotNull(message.string("format"))
+            requireNotNull(message.string("format")),
+            model(message.string("model"))
         )
     }
     fun start(output: OutputStream, format: String, header: ByteArray? = null) = writeMessage(
