@@ -96,7 +96,8 @@ data class VoiceView(
     /** The number of ended voice records with a billing note that block a new press until cleared or 24 h pass. */
     val heldNotes: Int = 0
 ) {
-    override fun toString(): String = "VoiceView($phase, offered=$offered, available=$available, redacted)"
+    override fun toString(): String =
+        "VoiceView($phase, offered=$offered, available=$available, redacted)"
 }
 
 /**

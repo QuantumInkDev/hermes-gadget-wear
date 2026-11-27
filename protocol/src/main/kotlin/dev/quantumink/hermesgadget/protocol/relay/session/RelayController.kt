@@ -37,7 +37,9 @@ import dev.quantumink.hermesgadget.protocol.relay.RelayScope
 import dev.quantumink.hermesgadget.protocol.relay.RelayTransport
 import dev.quantumink.hermesgadget.protocol.relay.RequestId
 import dev.quantumink.hermesgadget.protocol.relay.TaskState
+import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
 import dev.quantumink.hermesgadget.protocol.relay.state.AckOutcome
+import dev.quantumink.hermesgadget.protocol.relay.state.AggregateShape
 import dev.quantumink.hermesgadget.protocol.relay.state.BindingToken
 import dev.quantumink.hermesgadget.protocol.relay.state.CallKind
 import dev.quantumink.hermesgadget.protocol.relay.state.CallRef
@@ -86,9 +88,6 @@ import dev.quantumink.hermesgadget.protocol.relay.state.TurnEntry
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnKey
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnLedger
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnPhase
-import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceCaptureLedger
-import dev.quantumink.hermesgadget.protocol.relay.VoiceSend
-import dev.quantumink.hermesgadget.protocol.relay.state.AggregateShape
 import dev.quantumink.hermesgadget.protocol.relay.voice.AbortCode
 import dev.quantumink.hermesgadget.protocol.relay.voice.AdmissionOutcome
 import dev.quantumink.hermesgadget.protocol.relay.voice.BeginOutcome
@@ -105,6 +104,7 @@ import dev.quantumink.hermesgadget.protocol.relay.voice.CaptureStarted
 import dev.quantumink.hermesgadget.protocol.relay.voice.DownlinkEvent
 import dev.quantumink.hermesgadget.protocol.relay.voice.DownlinkStream
 import dev.quantumink.hermesgadget.protocol.relay.voice.DraftOutcome
+import dev.quantumink.hermesgadget.protocol.relay.voice.PlanRefusal as CapturePlanRefusal
 import dev.quantumink.hermesgadget.protocol.relay.voice.ResultOutcome
 import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechDelivery
 import dev.quantumink.hermesgadget.protocol.relay.voice.SpeechId
@@ -117,12 +117,12 @@ import dev.quantumink.hermesgadget.protocol.relay.voice.UplinkRefusal
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceAdmission
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceAvailability
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceCalls
+import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceCaptureLedger
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceDirection
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceFrame
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceLimits
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceParse
 import dev.quantumink.hermesgadget.protocol.relay.voice.VoiceStream
-import dev.quantumink.hermesgadget.protocol.relay.voice.PlanRefusal as CapturePlanRefusal
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeAnswer
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeCalls
 import dev.quantumink.hermesgadget.protocol.relay.wake.WakeTarget
@@ -1152,7 +1152,6 @@ class RelayController(
         evictOwed()
         publish()
     }
-
 
     // -- canonical voice (V5): every call below is a deliberate user action or the microphone it started ----------
 
@@ -4732,9 +4731,10 @@ class RelayController(
         }
     }
 
-    private fun voiceOffered(): Boolean =
-        voiceSocket?.let { it.generation == socketGeneration && it.availability.canCapture } == true &&
-            voiceListed()
+    private fun voiceOffered(): Boolean = voiceSocket?.let {
+        it.generation == socketGeneration && it.availability.canCapture
+    } == true &&
+        voiceListed()
 
     /** C1 (design §5.2): selected, bound on this generation, nothing of the user's own still awaited here. */
     private fun voiceAvailable(): Boolean {
@@ -4818,19 +4818,25 @@ class RelayController(
             runtime?.authority?.isCurrent(live.bound) == true
 
     private fun onCaptureStarted(live: LiveCapture, result: RelayCallResult<CaptureStarted>) {
-        val started = ((result as? RelayCallResult.Outcome)?.outcome as? RelayOutcome.Success)?.value
+        val answer = (result as? RelayCallResult.Outcome)?.outcome
+        val started = (answer as? RelayOutcome.Success)?.value
         if (liveCapture !== live) {
             // Cancelled, lost or replaced while `start` was in flight: drop whatever the server accepted.
             if (started != null || result is RelayCallResult.TimedOut) sendDiscard(live.key)
             return publish()
         }
         if (started == null) {
-            val error = ((result as? RelayCallResult.Outcome)?.outcome as? RelayOutcome.Failed)?.error
+            val error = (answer as? RelayOutcome.Failed)?.error
             val notice = when (error?.code) {
                 RelayErrorCode.BUSY, RelayErrorCode.RATE_LIMITED -> VoiceNotice.BUSY
                 else -> VoiceNotice.NOT_SENT
             }
-            endLive(live, cancel = true, notice = notice, discard = result is RelayCallResult.TimedOut)
+            endLive(
+                live,
+                cancel = true,
+                notice = notice,
+                discard = result is RelayCallResult.TimedOut
+            )
             if (error != null && error.action != RelayErrorAction.RETRY_SAME_REQUEST &&
                 error.action != RelayErrorAction.FAILED
             ) {
@@ -4884,7 +4890,8 @@ class RelayController(
         val frame = step.frame
         if (frame == null) {
             // The recording reached the server's length or size bound: it ends here and is sent (as stock does at its cap).
-            if (step.refusal == UplinkRefusal.TOO_LONG || step.refusal == UplinkRefusal.TOO_MANY_FRAMES ||
+            if (step.refusal == UplinkRefusal.TOO_LONG ||
+                step.refusal == UplinkRefusal.TOO_MANY_FRAMES ||
                 step.refusal == UplinkRefusal.TOO_MANY_BYTES
             ) {
                 releaseLive(live)
@@ -4932,7 +4939,8 @@ class RelayController(
                 live,
                 cancel = true,
                 notice = when (plan.reason) {
-                    CapturePlanRefusal.TOO_SHORT, CapturePlanRefusal.NO_AUDIO -> VoiceNotice.TOO_SHORT
+                    CapturePlanRefusal.TOO_SHORT,
+                    CapturePlanRefusal.NO_AUDIO -> VoiceNotice.TOO_SHORT
                     CapturePlanRefusal.SNAPSHOT_TOO_MANY -> VoiceNotice.PENDING_REVIEW
                     else -> VoiceNotice.NOT_SENT
                 },
@@ -4941,7 +4949,12 @@ class RelayController(
             is CapturePlan.Planned -> {
                 if (!adopt(rt.copy(captures = step.ledger))) {
                     // Not durable: `finish` is never written; the server's audio is dropped instead.
-                    return endLive(live, cancel = true, notice = VoiceNotice.STORAGE, discard = true)
+                    return endLive(
+                        live,
+                        cancel = true,
+                        notice = VoiceNotice.STORAGE,
+                        discard = true
+                    )
                 }
                 liveCapture = null
                 voicePhase = VoicePhase.SENDING
@@ -4957,7 +4970,14 @@ class RelayController(
         val rt = runtime
         val at = now()
         if (rt != null && at != null) {
-            val step = if (cancel) rt.captures.cancel(live.key, at) else rt.captures.lose(live.key, at)
+            val step = if (cancel) {
+                rt.captures.cancel(
+                    live.key,
+                    at
+                )
+            } else {
+                rt.captures.lose(live.key, at)
+            }
             if (step.result) advance(rt.copy(captures = forgetPlain(step.ledger, live.key)))
         }
         if (discard) sendDiscard(live.key)
@@ -4992,7 +5012,10 @@ class RelayController(
                     val ended = step.result.ended
                     keepCaptures(rt, forgetPlain(step.ledger, key), step.effects)
                     when {
-                        ended == CaptureEnd.NOT_SEALED -> captureEnded(key, VoiceNotice.LOST_NOT_BILLED)
+                        ended == CaptureEnd.NOT_SEALED -> captureEnded(
+                            key,
+                            VoiceNotice.LOST_NOT_BILLED
+                        )
                         ended == CaptureEnd.UNKNOWN_OUTCOME ->
                             captureEnded(key, VoiceNotice.UNKNOWN_MAY_BE_BILLED)
                         outcome.error.action == RelayErrorAction.RETRY_SAME_REQUEST ->
@@ -5029,7 +5052,11 @@ class RelayController(
     }
 
     /** A capture transition: persisted when it says so (billing evidence, lifecycle); otherwise kept in memory only. */
-    private fun keepCaptures(rt: RelayRuntime, captures: VoiceCaptureLedger, effects: List<CaptureEffect>) {
+    private fun keepCaptures(
+        rt: RelayRuntime,
+        captures: VoiceCaptureLedger,
+        effects: List<CaptureEffect>
+    ) {
         if (CaptureEffect.PersistAggregate in effects) {
             advance(rt.copy(captures = captures))
         } else {
@@ -5066,8 +5093,10 @@ class RelayController(
     }
 
     /** The long-poll wait: inside the local request deadline, never above the server's bound. */
-    private fun voiceWaitMs(): Int =
-        (timing.requestTimeoutMs - VOICE_WAIT_MARGIN_MS).coerceIn(0, VoiceLimits.RESULT_WAIT_MS.toLong()).toInt()
+    private fun voiceWaitMs(): Int = (timing.requestTimeoutMs - VOICE_WAIT_MARGIN_MS).coerceIn(
+        0,
+        VoiceLimits.RESULT_WAIT_MS.toLong()
+    ).toInt()
 
     private fun applyCaptureResult(
         rt: RelayRuntime,
@@ -5103,7 +5132,11 @@ class RelayController(
                         CaptureEnd.UNKNOWN_OUTCOME -> VoiceNotice.UNKNOWN_MAY_BE_BILLED
                         CaptureEnd.DISCARDED -> VoiceNotice.NONE
                         else ->
-                            if (billed) VoiceNotice.FAILED_MAY_BE_BILLED else VoiceNotice.FAILED_NOT_BILLED
+                            if (billed) {
+                                VoiceNotice.FAILED_MAY_BE_BILLED
+                            } else {
+                                VoiceNotice.FAILED_NOT_BILLED
+                            }
                     }
                 )
             }
@@ -5158,7 +5191,8 @@ class RelayController(
                     schedulePoll()
                     publish()
                 }
-                sendDiscard(key) // the durable turn holds the words now: erase the server's copy early
+                // The durable turn holds the words now: erase the server's copy early.
+                sendDiscard(key)
                 schedulePoll()
             }
             is AdmissionOutcome.DraftOnly -> {
@@ -5241,7 +5275,9 @@ class RelayController(
         for (entry in current.captures.entriesFor(bound.scope)) {
             val waiting = entry.lifecycle == CaptureLifecycle.FINISHING ||
                 entry.lifecycle == CaptureLifecycle.AWAITING_RESULT
-            if (waiting && entry.key.conversation == bound.conversation && entry.key !in voicePolls) {
+            if (waiting && entry.key.conversation == bound.conversation &&
+                entry.key !in voicePolls
+            ) {
                 voicePolls[entry.key] = 0
                 pollCapture(entry.key, 0)
             }
@@ -5251,7 +5287,9 @@ class RelayController(
 
     /** Selection change, leave or deletion: a recording is cancelled; speech of the old conversation stops; drafts stay put. */
     private fun voiceSelectionChanged() {
-        liveCapture?.let { endLive(it, cancel = true, notice = VoiceNotice.NONE, discard = it.started) }
+        liveCapture?.let {
+            endLive(it, cancel = true, notice = VoiceNotice.NONE, discard = it.started)
+        }
         stopSpeech()
         voiceDraft = null
         voiceIdle()
@@ -5259,7 +5297,9 @@ class RelayController(
 
     /** The socket generation (or the foreground session) ended: its recording is lost, speech stops, voice is off until asked again. */
     private fun voiceSessionEnded(attachAgain: Boolean) {
-        liveCapture?.let { endLive(it, cancel = false, notice = VoiceNotice.NOT_SENT, discard = false) }
+        liveCapture?.let {
+            endLive(it, cancel = false, notice = VoiceNotice.NOT_SENT, discard = false)
+        }
         liveCapture = null
         val spoken = speaking
         speaking = null
@@ -5292,7 +5332,11 @@ class RelayController(
     // -- live reply speech (design §9.5, server mode only) ------------------------------------------------------
 
     private fun rememberLiveSpeech(turn: TurnKey) {
-        while (liveSpeeches.size >= MAX_LIVE_SPEECHES) liveSpeeches.remove(liveSpeeches.keys.first())
+        while (liveSpeeches.size >=
+            MAX_LIVE_SPEECHES
+        ) {
+            liveSpeeches.remove(liveSpeeches.keys.first())
+        }
         liveSpeeches[turn] = LiveSpeech(turn)
     }
 
@@ -5301,7 +5345,8 @@ class RelayController(
         val bound = token ?: return
         val rt = runtime ?: return
         val socket = voiceSocket ?: return
-        if (speaker == null || liveCapture != null || speaking != null || voicePhase != VoicePhase.IDLE ||
+        if (speaker == null || liveCapture != null || speaking != null ||
+            voicePhase != VoicePhase.IDLE ||
             socket.generation != socketGeneration || !supports(RelayMethod.VOICE_SPEAK) ||
             CaptureFormat.PCM16 !in socket.availability.serverSpeechFormats ||
             liveSpeeches.values.any { it.inFlight }
@@ -5384,10 +5429,15 @@ class RelayController(
                     live.done = true
                     val value = outcome.value
                     when (value.state) {
-                        SpeechState.PREPARING, SpeechState.STREAMING -> startSpeech(id, bound, value)
+                        SpeechState.PREPARING, SpeechState.STREAMING -> startSpeech(
+                            id,
+                            bound,
+                            value
+                        )
                         SpeechState.FAILED -> voiceFlag(VoiceNotice.SPEECH_FAILED)
                         SpeechState.ABORTED -> voiceFlag(VoiceNotice.SPEECH_INTERRUPTED)
-                        else -> Unit // off, no_final, not_speakable, unavailable, completed, stopped, unknown: nothing to play
+                        // off, no_final, not_speakable, unavailable, completed, stopped, unknown
+                        else -> Unit
                     }
                 }
                 is RelayOutcome.Failed -> when (outcome.error.code) {
@@ -5476,7 +5526,6 @@ class RelayController(
         request(VoiceCalls.stop(current.id)) { }
         if (notice != null) voiceFlag(notice)
     }
-
 
     // -- the user interface state ------------------------------------------------------------------------------
 

@@ -59,7 +59,8 @@ internal class RelayActions(
     val cancelCacheReview: () -> Unit = {},
     val retention: (Int) -> Unit = {},
     val listWake: () -> Unit = {},
-    val wake: (String) -> Unit = {}
+    val wake: (String) -> Unit = {},
+    val clearVoiceNotes: () -> Unit = {}
 ) {
     companion object {
         val NONE = RelayActions()
@@ -646,34 +647,5 @@ private fun TurnRow(turn: TurnView, actions: RelayActions) {
                 }) { Text("Stop tracking") }
             }
         }
-    }
-}
-
-/** The typed composer that replaces the stock controls inside a selected Relay conversation (no microphone). */
-@Composable
-internal fun RelayComposer(
-    state: PhoneConversationState,
-    draft: (String) -> Unit,
-    send: () -> Unit,
-    modifier: Modifier = Modifier,
-    speaker: String = "Hermes"
-) {
-    Column(
-        modifier.fillMaxWidth().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        OutlinedTextField(
-            state.draft,
-            draft,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Message to $speaker") },
-            enabled = state.relay.canSend && !state.sending,
-            maxLines = 4
-        )
-        if (state.error.isNotBlank()) Text(state.error, color = MaterialTheme.colorScheme.error)
-        Button(
-            send,
-            enabled = state.relay.canSend && !state.sending && state.draft.isNotBlank()
-        ) { Text("Send") }
     }
 }

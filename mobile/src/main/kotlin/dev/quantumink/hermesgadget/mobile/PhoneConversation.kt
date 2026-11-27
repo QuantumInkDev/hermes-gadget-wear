@@ -38,6 +38,8 @@ import dev.quantumink.hermesgadget.protocol.relay.session.InboxInput
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayController
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayPhase
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayUiState
+import dev.quantumink.hermesgadget.protocol.relay.session.VoiceNotice
+import dev.quantumink.hermesgadget.protocol.relay.session.VoiceSpeaker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -72,7 +74,9 @@ data class PhoneConversationState(
     val replayReady: Boolean = false,
     val moreReady: Boolean = false,
     /** Observed output of the current response playback; never a preference or device identity. */
-    val output: PlaybackOutput = PlaybackOutput.UNKNOWN
+    val output: PlaybackOutput = PlaybackOutput.UNKNOWN,
+    /** Microphone level of a Relay hold-to-talk (its frames go to the controller, not to [connection]). */
+    val relayLevel: Float = 0f
 ) {
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
@@ -127,6 +131,23 @@ class PhoneConversation @JvmOverloads constructor(
     private val cues = RecordingCues(application)
     private val walking by lazy { WalkingPreferences(application) }
 
+    /** A Relay hold-to-talk: its capture id once the controller accepted the press (design §11 "Hold"). */
+    private class RelayRecording(val version: Long) {
+        @Volatile var capture: String? = null
+        var released = false
+        var cancelled = false
+
+        /** This capture was seen in the controller's view; only then may a later view end the microphone. */
+        var seen = false
+    }
+    private var relayRecording: RelayRecording? = null
+
+    /** The controller's speech generation that owns [playback], or null when the stock path does. */
+    private var relaySpeech: Long? = null
+    private var relayNoticeSerial = 0L
+    private var relayDraftTaken: String? = null
+    private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
     // Walking mode: the current reply's spoken progress and its last received clip, memory only.
     private val replayRecorder = ReplayRecorder()
     private var walkingReply: WalkingReply? = null
@@ -150,6 +171,8 @@ class PhoneConversation @JvmOverloads constructor(
                 }
             }
             mutable.update { if (it.visible) it.copy(relay = ui) else it }
+            // The session lock is held here: the microphone owner reacts on the main thread, never under it.
+            main.post { relayVoiceChanged(ui) }
         }.apply { setLeaseGuard { PhoneRelay.current(application, relayForeground) } }
     private var inboxPending: Pair<String, Boolean>? = null
     private var inboxInputResult: (
@@ -632,6 +655,7 @@ class PhoneConversation @JvmOverloads constructor(
         )
         relaySession.perform(profile.endpoint.url, relayForeground) {
             it.attachTransport(connection?.relayTransport)
+            if (relayOn) it.voiceSpeaker(relaySpeaker(version), walking.enabled.value)
         }
         mutable.update { it.copy(error = notice, sessionVersion = version, relayRequested = false) }
         connection?.connect()
@@ -927,11 +951,15 @@ class PhoneConversation @JvmOverloads constructor(
 
     @Synchronized fun startRecording() {
         val current = mutable.value
-        if (PhoneRelay.voiceRoute(current.relay) == InputRoute.UNAVAILABLE) {
-            // Never routed to the physical-device stock chat; canonical voice is a later, separately reviewed stage.
-            endRecordingAttempt()
-            notice("Voice is not available in a Relay conversation yet. You can type.")
-            return
+        when (PhoneRelay.voiceRoute(current.relay)) {
+            InputRoute.UNAVAILABLE -> {
+                // Never routed to the physical-device stock chat: inside a Relay conversation only canonical voice records.
+                endRecordingAttempt()
+                notice(VOICE_TYPE_INSTEAD)
+                return
+            }
+            InputRoute.RELAY -> return startRelayRecording(current)
+            InputRoute.STOCK -> Unit
         }
         if (recordingRequested) return
         if (current.visible && !current.sending &&
@@ -948,14 +976,221 @@ class PhoneConversation @JvmOverloads constructor(
     }
 
     @Synchronized fun finishRecording() {
+        relayRecording?.let { return finishRelayRecording(it) }
         endRecordingAttempt()
         if (mutable.value.visible && capture?.finish() != true) connection?.finishRecording()
     }
 
     @Synchronized fun cancelRecording() {
+        relayRecording?.let { return cancelRelayRecording(it, VoiceNotice.NONE) }
         endRecordingAttempt()
         capture?.stop()
         connection?.cancelRecording()
+    }
+
+    // -- Relay hold-to-talk (canonical voice): the microphone is here, everything else is the controller's ---------------
+
+    private fun startRelayRecording(current: PhoneConversationState) {
+        val profile = current.profile
+        val microphone = capture
+        if (relayRecording != null || recordingRequested || profile == null || microphone == null ||
+            !current.visible || current.sending
+        ) {
+            if (relayRecording == null) endRecordingAttempt()
+            return
+        }
+        stopPlayback() // a new capture stops speech first
+        val recording = RelayRecording(epoch)
+        relayRecording = recording
+        recordingRequested = true
+        mutable.update { it.copy(error = "", recordingStartedAt = null, relayLevel = 0f) }
+        relaySession.perform(profile.endpoint.url, relayForeground) { controller ->
+            controller.voicePress { id ->
+                main.post { relayPressAnswered(recording, controller, microphone, id) }
+            }
+        }
+    }
+
+    @Synchronized private fun relayPressAnswered(
+        recording: RelayRecording,
+        controller: RelayController,
+        microphone: PcmCapture,
+        id: String?
+    ) {
+        val current =
+            relayRecording === recording && active(recording.version) && !recording.cancelled
+        if (id == null) {
+            if (relayRecording === recording) {
+                relayRecording = null
+                endRecordingAttempt()
+            }
+            return
+        }
+        if (!current) return controller.voiceCancel(id)
+        recording.capture = id
+        if (recording.released) {
+            // Let go before the press was even accepted: nothing to send.
+            relayRecording = null
+            controller.voiceCancel(id, VoiceNotice.TOO_SHORT)
+            endRecordingAttempt()
+            return
+        }
+        val version = recording.version
+        microphone.start(
+            onFrame = { bytes ->
+                controller.voiceAudio(id, bytes)
+                val level = dev.quantumink.hermesgadget.protocol.pcmLevel(bytes)
+                mutable.update {
+                    if (it.sessionVersion ==
+                        version
+                    ) {
+                        it.copy(relayLevel = level)
+                    } else {
+                        it
+                    }
+                }
+            },
+            onFailure = {
+                main.post {
+                    synchronized(this) {
+                        if (relayRecording ===
+                            recording
+                        ) {
+                            cancelRelayRecording(recording, VoiceNotice.MIC_FAILED)
+                        }
+                    }
+                }
+            },
+            format = "pcm16",
+            onStarted = {
+                main.post {
+                    synchronized(this) {
+                        if (active(version) && relayRecording === recording) {
+                            mutable.update {
+                                it.copy(recordingStartedAt = SystemClock.uptimeMillis())
+                            }
+                            cues.play(Cue.START)
+                        }
+                    }
+                }
+            },
+            // After the last frame: the controller sends `finish` (or discards a too-short one).
+            onFinished = { controller.voiceRelease(id) }
+        )
+    }
+
+    private fun finishRelayRecording(recording: RelayRecording) {
+        recording.released = true
+        val id = recording.capture
+        if (id == null) {
+            // The press is not accepted yet; its answer cancels it.
+            endRecordingAttempt()
+            return
+        }
+        relayRecording = null
+        if (capture?.finish() == true) {
+            cues.play(Cue.FINISH)
+        } else {
+            capture?.stop()
+            relayCancel(id, VoiceNotice.TOO_SHORT)
+        }
+        endRecordingAttempt()
+    }
+
+    private fun cancelRelayRecording(recording: RelayRecording, why: VoiceNotice) {
+        recording.cancelled = true
+        if (relayRecording === recording) relayRecording = null
+        capture?.stop()
+        val id = recording.capture
+        if (id != null) {
+            relayCancel(id, why)
+            cues.play(Cue.CANCEL)
+        }
+        endRecordingAttempt()
+    }
+
+    private fun relayCancel(id: String, why: VoiceNotice) {
+        val endpoint = mutable.value.profile?.endpoint?.url ?: return
+        relaySession.perform(endpoint, relayForeground) { it.voiceCancel(id, why) }
+    }
+
+    /** The controller's view changed: follow it with the microphone, take a draft, show a notice. Main thread. */
+    @Synchronized private fun relayVoiceChanged(ui: RelayUiState) {
+        if (!mutable.value.visible || ui.foregroundSession != relayForeground) return
+        val voice = ui.voice
+        val recording = relayRecording
+        val id = recording?.capture
+        if (recording != null && id != null) {
+            if (voice.capture == id) recording.seen = true
+            when (PhoneRelay.micFollow(id, recording.seen, voice)) {
+                PhoneRelay.MicFollow.KEEP -> Unit
+                PhoneRelay.MicFollow.FINISH -> {
+                    // The controller ended the upload itself (its length bound) and sends it: stop listening.
+                    relayRecording = null
+                    capture?.stop()
+                    cues.play(Cue.FINISH)
+                    endRecordingAttempt()
+                }
+                PhoneRelay.MicFollow.CANCEL -> {
+                    relayRecording = null
+                    capture?.stop()
+                    cues.play(Cue.CANCEL)
+                    endRecordingAttempt()
+                }
+            }
+        }
+        voice.draft?.let { draft ->
+            if (draft.id != relayDraftTaken) {
+                relayDraftTaken = draft.id
+                draft(PhoneRelay.mergeDraft(mutable.value.draft, draft.text))
+                mutable.value.profile?.endpoint?.url?.let { endpoint ->
+                    relaySession.perform(endpoint, relayForeground) { it.voiceDraftTaken(draft.id) }
+                }
+            }
+        }
+        if (voice.noticeSerial != relayNoticeSerial) {
+            relayNoticeSerial = voice.noticeSerial
+            if (voice.notice != VoiceNotice.NONE) notice(voiceNoticeText(voice.notice))
+        }
+    }
+
+    /** Relay server speech of a reply plays through the same playback path as stock voice. Calls arrive on the controller thread. */
+    private fun relaySpeaker(version: Long) = object : VoiceSpeaker {
+        override fun begin(speech: Long) {
+            main.post {
+                synchronized(this@PhoneConversation) {
+                    if (!active(version) || relayRecording != null) return@synchronized
+                    stopPlayback()
+                    clearWalking()
+                    relaySpeech = speech
+                    startPlayback(version, 16000, null)
+                }
+            }
+        }
+        override fun audio(speech: Long, pcm: ByteArray) {
+            main.post {
+                synchronized(this@PhoneConversation) {
+                    if (active(version) && relaySpeech == speech) playback?.offer(pcm)
+                }
+            }
+        }
+        override fun end(speech: Long) {
+            main.post {
+                synchronized(this@PhoneConversation) {
+                    if (active(version) && relaySpeech == speech) playback?.finish()
+                }
+            }
+        }
+        override fun stop(speech: Long) {
+            main.post {
+                synchronized(this@PhoneConversation) {
+                    if (relaySpeech == speech) {
+                        relaySpeech = null
+                        stopPlayback()
+                    }
+                }
+            }
+        }
     }
 
     /** Permission never auto-starts a stale press; the UI receives a terminal attempt signal. */
@@ -983,6 +1218,12 @@ class PhoneConversation @JvmOverloads constructor(
     @Synchronized fun stopPlayback() {
         // Invalidate synthesis, interruption, level and drain callbacks before stopping adapters.
         ++playbackVersion
+        relaySpeech?.let { speech ->
+            relaySpeech = null
+            mutable.value.profile?.endpoint?.url?.let { endpoint ->
+                relaySession.perform(endpoint, relayForeground) { it.voiceStopSpeech(speech) }
+            }
+        }
         speech?.cancel()
         clientAudio = false
         val previous = playback
@@ -1008,6 +1249,8 @@ class PhoneConversation @JvmOverloads constructor(
         ++epoch // Invalidate observers before stopping adapters or closing the socket.
         recordingToken = null
         recordingRequested = false
+        relayRecording?.cancelled = true
+        relayRecording = null
         recordingFeedback?.invalidate()
         recordingFeedback = null
         capture?.stop()
@@ -1120,7 +1363,8 @@ class PhoneConversation @JvmOverloads constructor(
             cancelCacheReview = { run { it.cancelCacheReview() } },
             retention = { days -> run { it.setHistoryRetention(days) } },
             listWake = { run { it.listWakeTargets() } },
-            wake = { id -> run { it.wake(id) } }
+            wake = { id -> run { it.wake(id) } },
+            clearVoiceNotes = { run { it.clearVoiceNotes() } }
         )
     }
 

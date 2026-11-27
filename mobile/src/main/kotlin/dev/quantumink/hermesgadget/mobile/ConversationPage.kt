@@ -309,7 +309,14 @@ internal fun ConversationContent(
                                 Modifier.heightIn(
                                     max = controlsHeight
                                 ).verticalScroll(rememberScrollState()),
-                                speaker = speakerName(state.profile?.label, page?.profile?.name)
+                                speaker = speakerName(state.profile?.label, page?.profile?.name),
+                                voice = RelayVoiceControls(
+                                    record,
+                                    finish,
+                                    cancelRecording,
+                                    stopVoice,
+                                    relayActions.clearVoiceNotes
+                                )
                             )
                         } else {
                             ConversationControls(

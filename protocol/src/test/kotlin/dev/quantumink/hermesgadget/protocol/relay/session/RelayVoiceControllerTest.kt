@@ -56,11 +56,12 @@ class RelayVoiceControllerTest {
         VoiceVectors.load(file).first { it.id == id }.result
 
     /** A captured result with only its identifiers moved to this session's ids (labelled readdressing, nothing else). */
-    private fun readdress(result: JsonObject, vararg ids: Pair<String, Any>): JsonObject = JsonObject(
-        result + ids.map { (name, value) ->
-            name to if (value is Int) JsonPrimitive(value) else JsonPrimitive(value.toString())
-        }
-    )
+    private fun readdress(result: JsonObject, vararg ids: Pair<String, Any>): JsonObject =
+        JsonObject(
+            result + ids.map { (name, value) ->
+                name to if (value is Int) JsonPrimitive(value) else JsonPrimitive(value.toString())
+            }
+        )
 
     /** The 640-byte PCM payload of the captured uplink (`uplink-pcm/stream`, 13 frames, seq 0..12). */
     private val capturedUplink: List<ByteArray> by lazy {
@@ -69,11 +70,17 @@ class RelayVoiceControllerTest {
         }.map { VoiceVectors.hex(it["raw_hex"]!!.jsonPrimitive.content) }
     }
 
-    private fun pcm(n: Int = 0): ByteArray = capturedUplink[n].copyOfRange(5, capturedUplink[n].size)
+    private fun pcm(n: Int = 0): ByteArray =
+        capturedUplink[n].copyOfRange(5, capturedUplink[n].size)
 
-    private fun voiceReady(output: Boolean = false, fx: ControllerFixture = ControllerFixture()): ControllerFixture {
+    private fun voiceReady(
+        output: Boolean = false,
+        fx: ControllerFixture = ControllerFixture()
+    ): ControllerFixture {
         fx.enable()
-        fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods + if (output) speakMethods else emptyList()))
+        fx.connect(
+            Dto.info(Dto.ALL_METHODS + inputMethods + if (output) speakMethods else emptyList())
+        )
         fx.answer(
             "relay.voice.info",
             if (output) {
@@ -143,7 +150,10 @@ class RelayVoiceControllerTest {
         return capture
     }
 
-    private fun sends(fx: ControllerFixture) = fx.log.filter { it.startsWith("send:") || it == "commit" }
+    private fun sends(fx: ControllerFixture) = fx.log.filter {
+        it.startsWith("send:") ||
+            it == "commit"
+    }
 
     @Test fun withoutVoiceMethodsNothingVoiceIsAskedAndTheMicrophoneStaysOff() {
         val fx = ControllerFixture()
@@ -206,7 +216,9 @@ class RelayVoiceControllerTest {
         audio(fx, capture, 10, from = 3)
         assertEquals(13, fx.transport.voiceFrames.size)
         // Byte for byte the captured uplink (channel 5, kind 0x02, seq 0..12), apart from the stream this client chose.
-        val stream = fx.frames("relay.voice.capture.start").single().params["stream"]!!.jsonPrimitive.int
+        val stream = fx.frames(
+            "relay.voice.capture.start"
+        ).single().params["stream"]!!.jsonPrimitive.int
         for ((n, frame) in fx.transport.voiceFrames.withIndex()) {
             val expected = capturedUplink[n].copyOf().also { it[1] = stream.toByte() }
             assertArrayEquals("frame $n", expected, frame)
@@ -233,7 +245,12 @@ class RelayVoiceControllerTest {
         val poll = fx.transport.next("relay.voice.capture.result")
         assertEquals(10_000, poll.params["wait_ms"]!!.jsonPrimitive.int)
         fx.log.clear()
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         // ONE write holds the prepared turn and the capture link; only then is the turn written, then the server copy erased.
         assertEquals(
             listOf("commit", "send:relay.turn.submit", "send:relay.voice.capture.discard"),
@@ -253,7 +270,10 @@ class RelayVoiceControllerTest {
         assertEquals(VoicePhase.IDLE, fx.ui.voice.phase)
         assertFalse(fx.ui.micAvailable)
         val requestId = RequestId.of(turn.requestId)!!
-        fx.transport.reply(submit, Dto.receipt(requestId, ReceiptStatus.TERMINAL, "completed", 1).toWire())
+        fx.transport.reply(
+            submit,
+            Dto.receipt(requestId, ReceiptStatus.TERMINAL, "completed", 1).toWire()
+        )
         fx.run()
         // The settled turn ends its capture; the plain record is forgotten and the microphone is free again.
         assertTrue(fx.store.reread().snapshot.captures.records.isEmpty())
@@ -272,7 +292,12 @@ class RelayVoiceControllerTest {
         val again = fx.frames("relay.voice.capture.result")
         assertEquals(2, again.size)
         assertEquals(again[0].params["capture_id"], again[1].params["capture_id"])
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         assertEquals(1, fx.frames("relay.turn.submit").size)
         assertEquals(1, fx.frames("relay.voice.capture.finish").size)
         assertEquals(1, fx.frames("relay.voice.capture.start").size)
@@ -283,12 +308,20 @@ class RelayVoiceControllerTest {
         recordAndSeal(fx)
         fx.disconnect()
         fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods))
-        fx.answer("relay.voice.info", captured("v4-input-info.json", "info/ok-input-pcm-only-output-null"))
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
         fx.listAnd(Dto.summary())
         fx.attachTo(Dto.binding(2))
         fx.log.clear()
         // The new binding reads the receipt; the spoken intent did not survive the reconnect.
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         assertTrue(fx.frames("relay.turn.submit").isEmpty())
         assertEquals("SECRET-TRANSCRIPT-4f1c9e", fx.ui.voice.draft?.text)
         assertEquals(VoiceNotice.DRAFT_OFFERED, fx.ui.voice.notice)
@@ -307,12 +340,20 @@ class RelayVoiceControllerTest {
         val fx = ControllerFixture(store = first.store)
         fx.prepare()
         fx.connect(Dto.info(Dto.ALL_METHODS + inputMethods))
-        fx.answer("relay.voice.info", captured("v4-input-info.json", "info/ok-input-pcm-only-output-null"))
+        fx.answer(
+            "relay.voice.info",
+            captured("v4-input-info.json", "info/ok-input-pcm-only-output-null")
+        )
         fx.listAnd(Dto.summary())
         fx.controller.select(Dto.conversation.value)
         fx.run()
         fx.attachTo(Dto.binding(3))
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         assertTrue(fx.frames("relay.turn.submit").isEmpty())
         assertTrue(fx.frames("relay.voice.capture.finish").isEmpty())
         assertTrue(fx.frames("relay.voice.capture.start").isEmpty())
@@ -398,12 +439,22 @@ class RelayVoiceControllerTest {
     @Test fun emptyUnknownAndLostOutcomesAreTruthfulAndNeverSubmitted() {
         val fx = voiceReady()
         recordAndSeal(fx)
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-empty")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-empty"
+        )
         assertEquals(VoiceNotice.EMPTY, fx.ui.voice.notice)
         assertEquals(0, fx.ui.voice.heldNotes)
 
         recordAndSeal(fx)
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-unknown")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-unknown"
+        )
         assertEquals(VoiceNotice.UNKNOWN_MAY_BE_BILLED, fx.ui.voice.notice)
         // An unknown outcome may have been billed: its note is kept until the user clears it (or 24 h pass).
         assertEquals(1, fx.ui.voice.heldNotes)
@@ -442,7 +493,12 @@ class RelayVoiceControllerTest {
         assertTrue(fx.frames("relay.voice.speak").isEmpty())
 
         recordAndSeal(fx)
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         val submit = fx.frames("relay.turn.submit").last()
         val request = submit.params["request_id"]!!.jsonPrimitive.content
         fx.transport.reply(
@@ -540,7 +596,12 @@ class RelayVoiceControllerTest {
 
     private fun settleVoiceTurn(fx: ControllerFixture) {
         recordAndSeal(fx)
-        answerCapture(fx, "relay.voice.capture.result", "v4-input-result-terminal.json", "result/ok-ok")
+        answerCapture(
+            fx,
+            "relay.voice.capture.result",
+            "v4-input-result-terminal.json",
+            "result/ok-ok"
+        )
         val submit = fx.frames("relay.turn.submit").last()
         fx.transport.reply(
             submit,

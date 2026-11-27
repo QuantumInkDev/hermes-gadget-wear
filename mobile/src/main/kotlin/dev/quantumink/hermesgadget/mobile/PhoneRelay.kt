@@ -7,6 +7,8 @@ import dev.quantumink.hermesgadget.protocol.relay.RelayOptIn
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayController
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayTiming
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayUiState
+import dev.quantumink.hermesgadget.protocol.relay.session.VoicePhase
+import dev.quantumink.hermesgadget.protocol.relay.session.VoiceView
 import dev.quantumink.hermesgadget.protocol.relay.state.SecureRequestIdEntropy
 
 /** Where a typed message or a hold-to-talk press goes. Inside a SELECTED Relay conversation nothing reaches the stock chat. */
@@ -38,11 +40,39 @@ internal object PhoneRelay {
 
     /**
      * Hold-to-talk. Stock stays exactly as it was while Relay is off or no Relay conversation is selected. Inside a selected
-     * Relay conversation the microphone is unavailable until canonical voice (V5) is reviewed: its audio is NEVER routed to the
-     * physical-device stock chat, and a stock transcript is never resubmitted.
+     * Relay conversation the audio goes ONLY to canonical voice (`relay.voice.capture.*`), and only when this socket negotiated
+     * it; otherwise the microphone is unavailable there. It is NEVER routed to the physical-device stock chat, and a stock
+     * transcript is never resubmitted.
      */
-    fun voiceRoute(relay: RelayUiState): InputRoute =
-        if (relay.relayOwnsComposer) InputRoute.UNAVAILABLE else InputRoute.STOCK
+    fun voiceRoute(relay: RelayUiState): InputRoute = when {
+        !relay.relayOwnsComposer -> InputRoute.STOCK
+        relay.micAvailable && relay.retainedSelected == null -> InputRoute.RELAY
+        else -> InputRoute.UNAVAILABLE
+    }
+
+    /** What the microphone does when the controller's voice view changes under a live Relay recording. */
+    enum class MicFollow { KEEP, FINISH, CANCEL }
+
+    /**
+     * [seen] is true once this recording's own capture was observed in the view; before that an older view (from before the
+     * press) changes nothing. The controller may end the upload itself (length bound: FINISH) or drop it (CANCEL).
+     */
+    fun micFollow(capture: String, seen: Boolean, voice: VoiceView): MicFollow {
+        val own = voice.capture == capture
+        return when {
+            own && voice.phase in LIVE -> MicFollow.KEEP
+            !seen -> MicFollow.KEEP
+            own && voice.phase in SEALING -> MicFollow.FINISH
+            else -> MicFollow.CANCEL
+        }
+    }
+
+    private val LIVE = setOf(VoicePhase.STARTING, VoicePhase.RECORDING)
+    private val SEALING = setOf(VoicePhase.SENDING, VoicePhase.TRANSCRIBING)
+
+    /** A transcript handed back as a draft joins what the user already typed; it is never sent by itself. */
+    fun mergeDraft(current: String, transcript: String): String =
+        (if (current.isBlank()) transcript else current.trimEnd() + " " + transcript).take(8192)
 
     /** The Relay opt-in of ONE connection: only when the user turned Relay on for this profile and its state is readable. */
     fun optIn(

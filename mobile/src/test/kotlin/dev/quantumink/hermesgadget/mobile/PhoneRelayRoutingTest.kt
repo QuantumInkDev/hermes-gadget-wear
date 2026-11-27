@@ -78,6 +78,36 @@ class PhoneRelayRoutingTest {
         }
     }
 
+    @Test fun aNegotiatedRelayMicrophoneRoutesToCanonicalVoiceAndNeverToTheStockChat() {
+        val state = RelayUiState(
+            phase = RelayPhase.SELECTED,
+            enabled = true,
+            selected = conversation,
+            canSend = true,
+            micAvailable = true
+        )
+        assertEquals(InputRoute.RELAY, PhoneRelay.voiceRoute(state))
+        assertEquals(InputRoute.RELAY, PhoneRelay.typedRoute(state))
+        // A retained (offline) thread never records, whatever the flag says.
+        val retained = state.copy(
+            retainedSelected = dev.quantumink.hermesgadget.protocol.relay.session.RetainedThread(
+                conversation.id,
+                1,
+                "Plan",
+                false,
+                emptyList()
+            )
+        )
+        assertEquals(InputRoute.UNAVAILABLE, PhoneRelay.voiceRoute(retained))
+        // No Relay conversation selected: the microphone is the stock one even if a voice flag were set.
+        assertEquals(
+            InputRoute.STOCK,
+            PhoneRelay.voiceRoute(
+                RelayUiState(phase = RelayPhase.READY, enabled = true, micAvailable = true)
+            )
+        )
+    }
+
     @Test fun stockAudioCapabilitiesAreExactlyTheStockOnesWhetherOrNotRelayIsOffered() {
         val stock = PhoneConversation.audioCapabilities(opus = false, clientSpeech = false)
         assertEquals(
