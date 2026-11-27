@@ -10,7 +10,7 @@ Updated 2026-11-27 (11:30 am). Keep this file short: current state, next step, b
 - Audio goes only to `relay.voice.capture.*` on channel 5 (PCM16), never to the stock chat; records are durable before
   start/finish; only receipt reads after a lost answer; a transcript that can't be auto-sent (reconnect, restore, hide,
   too late) lands in the message box as an unsent draft. Reply speech of a voice turn: server mode only, once, Stop works.
-- Branch `feat/phone-relay-voice` (off `relay/delivery` f6e44ee), not pushed. Tests: protocol 1,018 (22 new), mobile 260,
+- Branch `feat/phone-relay-voice` (off `relay/delivery` f6e44ee), not pushed. Tests: protocol 1,020 (22 new), mobile 260 (6 new),
   client 23, wear 18 unit tests pass; `:mobile:lintDebug` clean. Bundle (upload key, same cert as 0.2.6):
   `.local/releases/0.2.7-beta/quantum-relay-phone-0.2.7-beta-20011.aab`. Not on Play, not on the phone.
 - Server needs, per profile: `enable_relay_conversations` + `enable_relay_voice_input` (and `enable_relay_voice_output`
