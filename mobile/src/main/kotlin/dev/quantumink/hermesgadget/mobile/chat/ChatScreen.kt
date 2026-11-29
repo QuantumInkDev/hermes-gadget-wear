@@ -83,6 +83,7 @@ internal fun ChatScreen(
     var newConversation by remember(owner) { mutableStateOf(false) }
     var rename by remember(owner) { mutableStateOf(false) }
     var review by remember(owner) { mutableStateOf(false) }
+    var bannerDetail by remember(owner) { mutableStateOf(false) }
     // Captured when Hand off is tapped: later replies or callbacks never change what the owner is choosing from.
     var handoffSnapshot by remember(owner) {
         mutableStateOf<Pair<HandoffSource, List<HandoffMessage>>?>(null)
@@ -104,6 +105,17 @@ internal fun ChatScreen(
     val banner = chatBanner(state)
     val status = chatStatusLine(state)
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val runBannerAction = { action: BannerAction ->
+        when (action) {
+            BannerAction.REVIEW -> review = true
+            BannerAction.ALLOW_AGAIN -> relayActions.reauthorize()
+            BannerAction.CONNECT -> actions.connect()
+            BannerAction.CHECK_AGAIN, BannerAction.SAVE_AGAIN -> relayActions.retryStorage()
+            // Task 9 opens the failed deletes from here.
+            BannerAction.SHOW -> Unit
+        }
+    }
 
     // Sheet first, then pages: each back step goes one level up, and the chat itself still goes to Profiles.
     BackHandler(route != ChatRoute.CHAT) { route = ChatRoute.CHAT }
@@ -137,15 +149,8 @@ internal fun ChatScreen(
                             )
                         }
                     )
-                    BannerSlot(banner, onAction = { action ->
-                        when (action) {
-                            BannerAction.REVIEW -> review = true
-                            BannerAction.ALLOW_AGAIN -> relayActions.reauthorize()
-                            BannerAction.CONNECT -> actions.connect()
-                            BannerAction.CHECK_AGAIN, BannerAction.SAVE_AGAIN -> relayActions.retryStorage()
-                            // Task 9 opens the failed deletes from here.
-                            BannerAction.SHOW -> Unit
-                        }
+                    BannerSlot(banner, onAction = runBannerAction, onOpen = {
+                        if (banner?.kind == BannerKind.PROFILE_CHANGED) review = true else bannerDetail = true
                     })
                 }
                 chatBody(Modifier.weight(1f))
@@ -195,6 +200,21 @@ internal fun ChatScreen(
                 ) { RelayReview(state.relay, relayActions) }
             },
             confirmButton = { TextButton({ review = false }) { Text("Close") } }
+        )
+    }
+    if (bannerDetail && banner != null && banner.kind != BannerKind.PROFILE_CHANGED) {
+        AlertDialog(
+            onDismissRequest = { bannerDetail = false },
+            text = { Text(banner.text, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                banner.action?.let { action ->
+                    TextButton({
+                        bannerDetail = false
+                        runBannerAction(action)
+                    }) { Text(action.label()) }
+                }
+            },
+            dismissButton = { TextButton({ bannerDetail = false }) { Text("Close") } }
         )
     }
     handoffSnapshot?.let { (source, messages) ->

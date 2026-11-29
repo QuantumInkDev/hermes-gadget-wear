@@ -561,7 +561,6 @@ private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions, 
             )
         }
         TextButton(actions.closeRetained) { Text("Close retained view") }
-        TextButton({ actions.reviewCache(item.id) }) { Text("Review cache-only erase and rebuild") }
     }
     PhoneCopiesControls(relay, actions)
 }
@@ -575,6 +574,10 @@ internal fun PhoneCopiesControls(relay: RelayUiState, actions: RelayActions) {
     var days by remember(relay.retentionDays) {
         mutableStateOf(relay.retentionDays?.toString().orEmpty())
     }
+    // Starts the cache review for the open retained copy, else for the open conversation.
+    TextButton({
+        actions.reviewCache(relay.retainedSelected?.id ?: relay.selected?.id)
+    }) { Text("Review cache-only erase and rebuild") }
     if (relay.retainedProblem !=
         null
     ) {

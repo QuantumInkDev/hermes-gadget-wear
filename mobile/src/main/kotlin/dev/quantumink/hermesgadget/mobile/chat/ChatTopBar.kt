@@ -1,10 +1,12 @@
 package dev.quantumink.hermesgadget.mobile.chat
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,9 +36,6 @@ import dev.quantumink.hermesgadget.protocol.CatalogPage
 /** The portrait is always a square on the phone; only the watch face is round. */
 internal val PortraitShape = RoundedCornerShape(10.dp)
 
-/** True while the status line reads a connection state, so a tap on it opens the connection sheet. */
-internal fun statusOpensSheet(status: String): Boolean = status == "Offline" || status == "Connecting…"
-
 @Composable
 internal fun ChatTopBar(
     state: PhoneConversationState,
@@ -55,20 +54,34 @@ internal fun ChatTopBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(back) { Icon(painterResource(R.drawable.ic_back), "Back to profiles") }
-        Row(
-            Modifier.weight(1f).clickable(onClickLabel = "Open profile", role = Role.Button, onClick = openProfile),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        val toSheet = statusOpensSheet(state)
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             if (page != null) {
-                DirectoryPortrait(
-                    CatalogRepository.get(LocalContext.current),
-                    page,
-                    Modifier.padding(end = 12.dp),
-                    size = 44.dp,
-                    shape = PortraitShape
-                )
+                // The portrait always opens the profile, so it stays reachable when the name cell opens the sheet.
+                Box(
+                    Modifier.size(48.dp).clickable(
+                        onClickLabel = "Open profile",
+                        role = Role.Button,
+                        onClick = openProfile
+                    ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    DirectoryPortrait(
+                        CatalogRepository.get(LocalContext.current),
+                        page,
+                        size = 44.dp,
+                        shape = PortraitShape
+                    )
+                }
             }
-            Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+            Column(
+                Modifier.weight(1f).heightIn(min = 48.dp).clickable(
+                    onClickLabel = if (toSheet) "Connection details" else "Open profile",
+                    role = Role.Button,
+                    onClick = if (toSheet) openConnection else openProfile
+                ).padding(start = 12.dp, top = 6.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.Center
+            ) {
                 Text(
                     name,
                     Modifier.semantics { heading() },
@@ -78,13 +91,7 @@ internal fun ChatTopBar(
                 )
                 Text(
                     status,
-                    Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }.let {
-                        if (statusOpensSheet(status)) {
-                            it.clickable(onClickLabel = "Connection details", role = Role.Button, onClick = openConnection)
-                        } else {
-                            it
-                        }
-                    },
+                    Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,

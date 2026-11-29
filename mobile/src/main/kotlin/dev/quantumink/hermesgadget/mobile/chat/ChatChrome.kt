@@ -97,6 +97,10 @@ internal fun chatStatusLine(state: PhoneConversationState): String {
     }
 }
 
+/** True while the status line is a connection state (derived from the connection, never from rendered text). */
+internal fun statusOpensSheet(state: PhoneConversationState): Boolean =
+    state.connection.status != ConnectionStatus.PAIRED
+
 internal enum class TurnAction { CHECK, SEND_AGAIN, STOP_TRACKING, CLEAR }
 
 internal data class BubbleStatus(val text: String, val actions: List<TurnAction>)

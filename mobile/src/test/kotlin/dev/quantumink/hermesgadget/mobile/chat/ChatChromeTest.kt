@@ -182,4 +182,19 @@ class ChatChromeTest {
             assertNotNull(it.name, bubbleStatus(turn(it)).text.takeIf { t -> t.isNotBlank() })
         }
     }
+
+    @Test
+    fun `status opens the sheet from the connection, not from the rendered text`() {
+        val titled = state(
+            relay = RelayUiState(
+                phase = RelayPhase.SELECTED,
+                selected = ConversationItem("c1", "Offline", 0L, true)
+            )
+        )
+        assertEquals("Offline", chatStatusLine(titled))
+        assertTrue(!statusOpensSheet(titled))
+        assertTrue(statusOpensSheet(state(status = ConnectionStatus.OFFLINE)))
+        assertTrue(statusOpensSheet(state(status = ConnectionStatus.ERROR)))
+        assertTrue(statusOpensSheet(state(status = ConnectionStatus.CONNECTING)))
+    }
 }

@@ -26,7 +26,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.quantumink.hermesgadget.mobile.R
 
-private fun BannerAction.label(): String = when (this) {
+internal fun BannerAction.label(): String = when (this) {
     BannerAction.REVIEW -> "Review"
     BannerAction.ALLOW_AGAIN -> "Allow again"
     BannerAction.CONNECT -> "Connect"
@@ -40,6 +40,7 @@ private fun BannerAction.label(): String = when (this) {
 internal fun BannerSlot(
     banner: ChatBanner?,
     onAction: (BannerAction) -> Unit,
+    onOpen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (banner == null) return
@@ -60,7 +61,8 @@ internal fun BannerSlot(
         if (banner.kind == BannerKind.PROFILE_CHANGED) runCatching { focus.requestFocus() }
     }
     Surface(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+        onClick = onOpen,
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(16.dp),
         color = container,
