@@ -56,10 +56,6 @@ internal fun ConnectionHealthDialog(
     shareAllowed: Boolean,
     close: () -> Unit
 ) {
-    val context = LocalContext.current
-    // Preview is ephemeral and frozen. A changed live snapshot cannot silently change an export.
-    var preview by remember { mutableStateOf<ConnectionDiagnosticsSnapshot?>(null) }
-    var notice by remember { mutableStateOf("") }
     Dialog(onDismissRequest = close) {
         BoxWithConstraints {
             Surface(
@@ -78,71 +74,97 @@ internal fun ConnectionHealthDialog(
                         )
                         TextButton(close) { Text("Close") }
                     }
-                    Column(
-                        Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text("This phone only. Watch diagnostics are displayed on the watch.")
-                        ConnectionHealth.details(snapshot).forEach { Text(it) }
-                        Text(ConnectionHealth.playback(speaking, preparingSpeech))
-                        Text(ConnectionHealth.AUDIO_LIMIT)
-                        Text(ConnectionHealth.MEASUREMENT_LIMIT)
-                        TextButton({
-                            preview = snapshot
-                            notice = ""
-                        }) {
-                            Text(
-                                if (preview ==
-                                    null
-                                ) {
-                                    "Preview safe report"
-                                } else {
-                                    "Refresh report preview"
-                                }
-                            )
-                        }
-                        preview?.let { selected ->
-                            Text(
-                                "Report preview (frozen)",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                ConnectionDiagnosticsReport.encode(selected),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            TextButton({
-                                PhoneConnectionReport.copy(context, selected)
-                                notice = "Report copied"
-                            }) { Text("Copy report") }
-                            if (!shareAllowed) {
-                                Text(
-                                    "Sharing switches apps. Finish the current request, pairing, approval or voice playback first. Preview and Copy stay available."
-                                )
-                            }
-                            TextButton({
-                                try {
-                                    context.startActivity(
-                                        Intent.createChooser(
-                                            PhoneConnectionReport.share(selected),
-                                            "Share connection report"
-                                        ).putExtra(
-                                            Intent.EXTRA_EXCLUDE_COMPONENTS,
-                                            arrayOf(
-                                                ComponentName(context, ShareActivity::class.java)
-                                            )
-                                        )
-                                    )
-                                    notice = ""
-                                } catch (_: android.content.ActivityNotFoundException) {
-                                    notice = "No sharing app available"
-                                }
-                            }, enabled = shareAllowed) { Text("Share report") }
-                        }
-                        if (notice.isNotEmpty()) Text(notice)
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                        ConnectionHealthContent(snapshot, speaking, preparingSpeech, shareAllowed)
                     }
                 }
             }
         }
+    }
+}
+
+/**
+ * The body of Connection health: the diagnostics, then the safe-report preview, copy and share. Shared by the dialog and
+ * the connection sheet. [showReport] false leaves the report to the caller ([ConnectionReportActions]).
+ */
+@Composable
+internal fun ConnectionHealthContent(
+    snapshot: ConnectionDiagnosticsSnapshot,
+    speaking: Boolean,
+    preparingSpeech: Boolean,
+    shareAllowed: Boolean,
+    showReport: Boolean = true
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("This phone only. Watch diagnostics are displayed on the watch.")
+        ConnectionHealth.details(snapshot).forEach { Text(it) }
+        Text(ConnectionHealth.playback(speaking, preparingSpeech))
+        Text(ConnectionHealth.AUDIO_LIMIT)
+        Text(ConnectionHealth.MEASUREMENT_LIMIT)
+        if (showReport) ConnectionReportActions(snapshot, shareAllowed)
+    }
+}
+
+/** Preview, copy and share of the safe connection report, with the reason when sharing is blocked. */
+@Composable
+internal fun ConnectionReportActions(snapshot: ConnectionDiagnosticsSnapshot, shareAllowed: Boolean) {
+    val context = LocalContext.current
+    // Preview is ephemeral and frozen. A changed live snapshot cannot silently change an export.
+    var preview by remember { mutableStateOf<ConnectionDiagnosticsSnapshot?>(null) }
+    var notice by remember { mutableStateOf("") }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton({
+            preview = snapshot
+            notice = ""
+        }) {
+            Text(
+                if (preview ==
+                    null
+                ) {
+                    "Preview safe report"
+                } else {
+                    "Refresh report preview"
+                }
+            )
+        }
+        preview?.let { selected ->
+            Text(
+                "Report preview (frozen)",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                ConnectionDiagnosticsReport.encode(selected),
+                style = MaterialTheme.typography.bodySmall
+            )
+            TextButton({
+                PhoneConnectionReport.copy(context, selected)
+                notice = "Report copied"
+            }) { Text("Copy report") }
+            if (!shareAllowed) {
+                Text(
+                    "Sharing switches apps. Finish the current request, pairing, approval or voice playback first. Preview and Copy stay available."
+                )
+            }
+            TextButton({
+                try {
+                    context.startActivity(
+                        Intent.createChooser(
+                            PhoneConnectionReport.share(selected),
+                            "Share connection report"
+                        ).putExtra(
+                            Intent.EXTRA_EXCLUDE_COMPONENTS,
+                            arrayOf(
+                                ComponentName(context, ShareActivity::class.java)
+                            )
+                        )
+                    )
+                    notice = ""
+                } catch (_: android.content.ActivityNotFoundException) {
+                    notice = "No sharing app available"
+                }
+            }, enabled = shareAllowed) { Text("Share report") }
+        }
+        if (notice.isNotEmpty()) Text(notice)
     }
 }
 

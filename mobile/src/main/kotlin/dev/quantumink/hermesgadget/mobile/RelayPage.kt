@@ -273,7 +273,7 @@ private fun RelayOff(requested: Boolean, reason: RelayReason, actions: RelayActi
 }
 
 @Composable
-private fun RelayReview(relay: RelayUiState, actions: RelayActions) {
+internal fun RelayReview(relay: RelayUiState, actions: RelayActions) {
     Text(
         "The server or profile this phone talks to has changed. Nothing is sent until you review it."
     )
@@ -424,13 +424,15 @@ private fun OnlineHistoryControls(relay: RelayUiState, actions: RelayActions) {
     }
 }
 
+/** Rename and Bookmark need the server to allow edits, a continuable row with metadata, and no edit in flight. */
+internal fun metadataEditAllowed(item: ConversationItem, relay: RelayUiState): Boolean =
+    relay.canEditMetadata && item.canContinue && item.metadataState == null &&
+        item.revision >= 1 &&
+        relay.metadataIntents.none { it.conversationId.value == item.id }
+
 @Composable
 private fun MetadataControls(item: ConversationItem, relay: RelayUiState, actions: RelayActions) {
-    val pending = relay.metadataIntents.any { it.conversationId.value == item.id }
-    val allowed =
-        relay.canEditMetadata && item.canContinue && item.metadataState == null &&
-            item.revision >= 1 &&
-            !pending
+    val allowed = metadataEditAllowed(item, relay)
     var renaming by remember(item.id, relay.foregroundSession) { mutableStateOf(false) }
     var title by remember(item.id, item.revision, relay.foregroundSession) {
         mutableStateOf(item.title.orEmpty())
@@ -504,9 +506,6 @@ private fun MetadataIntents(relay: RelayUiState, actions: RelayActions) {
 @Composable
 private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions, speaker: String) {
     var query by remember(relay.identity, relay.foregroundSession) { mutableStateOf("") }
-    var days by remember(relay.retentionDays) {
-        mutableStateOf(relay.retentionDays?.toString().orEmpty())
-    }
     Text("Retained on this phone", style = MaterialTheme.typography.titleSmall)
     Text(
         "Local Relay text; read only. Copies grant no attach, send or control permission.",
@@ -563,6 +562,18 @@ private fun RetainedHistoryControls(relay: RelayUiState, actions: RelayActions, 
         }
         TextButton(actions.closeRetained) { Text("Close retained view") }
         TextButton({ actions.reviewCache(item.id) }) { Text("Review cache-only erase and rebuild") }
+    }
+    PhoneCopiesControls(relay, actions)
+}
+
+/**
+ * Retention and the cache review with its confirmation: the controls for what this phone keeps. Shown in the Relay
+ * section and on the profile page.
+ */
+@Composable
+internal fun PhoneCopiesControls(relay: RelayUiState, actions: RelayActions) {
+    var days by remember(relay.retentionDays) {
+        mutableStateOf(relay.retentionDays?.toString().orEmpty())
     }
     if (relay.retainedProblem !=
         null

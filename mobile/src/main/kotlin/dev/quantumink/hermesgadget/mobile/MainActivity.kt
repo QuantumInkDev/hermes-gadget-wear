@@ -435,8 +435,8 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     bottomBar = {
-                        if (WindowInsets.ime.getBottom(LocalDensity.current) ==
-                            0
+                        if (destination != "conversation" &&
+                            WindowInsets.ime.getBottom(LocalDensity.current) == 0
                         ) {
                             PhoneNavigationBar(
                                 if (destination ==
@@ -595,7 +595,8 @@ class MainActivity : ComponentActivity() {
                                 ::recordPhone,
                                 { navigate("profiles") },
                                 Modifier.weight(1f),
-                                ::startHandoff
+                                ::startHandoff,
+                                { requestSpeech(null, phone.page?.key) }
                             )
                             else -> Column(
                                 Modifier.weight(1f).verticalScroll(rememberScrollState())

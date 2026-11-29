@@ -475,7 +475,9 @@ internal fun DirectoryContent(
 internal fun DirectoryPortrait(
     repository: CatalogRepository,
     page: CatalogPage,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    size: androidx.compose.ui.unit.Dp = 64.dp,
+    shape: androidx.compose.ui.graphics.Shape = CircleShape
 ) {
     val hash = page.profile.portrait?.sha256
     var image by remember(hash) { mutableStateOf<ImageBitmap?>(null) }
@@ -491,7 +493,7 @@ internal fun DirectoryPortrait(
         }
     }
     Surface(
-        modifier.size(64.dp).clip(CircleShape),
+        modifier.size(size).clip(shape),
         color = MaterialTheme.colorScheme.surfaceContainerHighest
     ) {
         val portrait = image
@@ -510,7 +512,7 @@ internal fun DirectoryPortrait(
     }
 }
 
-private fun catalogStatus(status: CatalogStatus?, manual: Boolean): String = if (manual) {
+internal fun catalogStatus(status: CatalogStatus?, manual: Boolean): String = if (manual) {
     "Saved on phone · availability unverified"
 } else {
     when (status) {
