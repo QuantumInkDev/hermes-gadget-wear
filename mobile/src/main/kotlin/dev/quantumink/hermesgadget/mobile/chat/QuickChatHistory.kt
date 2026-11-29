@@ -10,9 +10,18 @@ internal object QuickChatHistory {
     const val MAX_TURNS = 30
     const val PICTURES_KEPT = 5
 
+    /**
+     * True when [a] and [b] are the same exchange: equal transcript, reply and reply revision (the revision compares by
+     * identity). Prompt, answerability and picture are ignored because archiving clears or strips them. The thread UI
+     * uses `sameExchange(visitTurns.last(), current)` to skip drawing the live exchange when it is already archived.
+     */
+    fun sameExchange(a: ConversationState, b: ConversationState): Boolean =
+        a.transcript == b.transcript && a.reply == b.reply && a.replyRevision === b.replyRevision
+
     /** Appends [current] as a finished turn (never answerable), capped to [MAX_TURNS], pictures on the newest few only. */
     fun archive(history: List<ConversationState>, current: ConversationState): List<ConversationState> {
         if (current.transcript.isBlank() && current.reply.isBlank()) return history
+        if (history.lastOrNull()?.let { sameExchange(it, current) } == true) return history
         val turns = (history + current.copy(prompt = null, canAnswer = false)).takeLast(MAX_TURNS)
         val firstWithPicture = turns.size - PICTURES_KEPT
         return turns.mapIndexed { index, turn ->

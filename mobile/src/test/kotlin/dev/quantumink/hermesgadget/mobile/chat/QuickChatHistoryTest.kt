@@ -55,6 +55,29 @@ class QuickChatHistoryTest {
         assertNull(history[0].picture)
     }
 
+    @Test fun archivingSameExchangeTwiceKeepsOne() {
+        val current = turn(1)
+        val once = QuickChatHistory.archive(emptyList(), current)
+        assertEquals(1, QuickChatHistory.archive(once, current).size)
+    }
+
+    @Test fun sameExchangeIgnoresPromptAndPicture() {
+        val live = turn(1, picture = true).copy(
+            prompt = Prompt("p1", "Run it?", "Allow?", 0L, null),
+            canAnswer = true
+        )
+        val archived = QuickChatHistory.archive(emptyList(), live).single().copy(picture = null)
+        assertTrue(QuickChatHistory.sameExchange(archived, live))
+        assertEquals(1, QuickChatHistory.archive(listOf(archived), live).size)
+    }
+
+    @Test fun newReplyRevisionIsADifferentExchange() {
+        val first = turn(1)
+        val retried = turn(1) // same text, but a fresh ConversationState carries a new revision
+        assertFalse(QuickChatHistory.sameExchange(first, retried))
+        assertEquals(2, QuickChatHistory.archive(QuickChatHistory.archive(emptyList(), first), retried).size)
+    }
+
     /**
      * PhoneConversation is an AndroidViewModel with no JVM harness, so hide(), cancel(true) and open() cannot run here.
      * They each reset the field to its default; this pins that default and that the state still redacts the turns.
