@@ -391,7 +391,7 @@ class PhoneConversationTest {
         factory: (
             (
                 android.content.Context,
-                () -> Unit,
+                (dev.quantumink.hermesgadget.client.PlaybackStop) -> Unit,
                 (Float) -> Unit,
                 () -> Unit
             ) -> dev.quantumink.hermesgadget.client.PcmPlayback

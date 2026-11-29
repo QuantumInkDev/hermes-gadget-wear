@@ -12,6 +12,7 @@ import dev.quantumink.hermesgadget.client.PcmCapture
 import dev.quantumink.hermesgadget.client.PcmPlayback
 import dev.quantumink.hermesgadget.client.PlaybackOutput
 import dev.quantumink.hermesgadget.client.PlaybackRoute
+import dev.quantumink.hermesgadget.client.PlaybackStop
 import dev.quantumink.hermesgadget.client.RecordingCues
 import dev.quantumink.hermesgadget.client.ReplayClip
 import dev.quantumink.hermesgadget.client.ReplayRecorder
@@ -81,7 +82,10 @@ data class PhoneConversationState(
      * The Relay composer's own draft (typed text and transcripts handed back unsent). Never [draft]: nothing of a Relay
      * conversation can be sent to the stock chat.
      */
-    val relayDraft: String = ""
+    val relayDraft: String = "",
+    /** Why the last spoken reply stopped by itself; cleared when the next playback starts, on a new session and on hide. */
+    val playbackStop: PlaybackStop? = null,
+    val playbackStopAtMs: Long = 0
 ) {
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
@@ -93,7 +97,7 @@ class PhoneConversation @JvmOverloads constructor(
     private val httpClient: OkHttpClient? = null,
     private val playbackFactory: (
         android.content.Context,
-        () -> Unit,
+        (PlaybackStop) -> Unit,
         (Float) -> Unit,
         () -> Unit
     ) -> PcmPlayback =
@@ -794,14 +798,16 @@ class PhoneConversation @JvmOverloads constructor(
         val stream = speechStream ?: ++playbackVersion
         val speaker = playbackFactory(
             getApplication(),
-            {
+            { reason ->
                 // Native callbacks may hold the playback lock. Re-enter the owner
                 // asynchronously, then revalidate before cancelling any newer work.
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     synchronized(this@PhoneConversation) {
                         if (active(version) && playbackVersion == stream) {
                             stopPlayback()
-                            notice("Playback interrupted.")
+                            mutable.update {
+                                it.copy(playbackStop = reason, playbackStopAtMs = System.currentTimeMillis())
+                            }
                         }
                     }
                 }
@@ -857,7 +863,9 @@ class PhoneConversation @JvmOverloads constructor(
                 playbackLevel = 0f,
                 mediaMuted = mediaMuted(),
                 replayReady = walkingOn && replayRecorder.clip != null,
-                output = PlaybackOutput.UNKNOWN
+                output = PlaybackOutput.UNKNOWN,
+                playbackStop = null,
+                playbackStopAtMs = 0
             )
         }
         if (replay == null) speaker.start(rate, header) else speaker.replay(replay)
@@ -1214,6 +1222,8 @@ class PhoneConversation @JvmOverloads constructor(
             replayReady = false,
             moreReady = false,
             output = PlaybackOutput.UNKNOWN,
+            playbackStop = null,
+            playbackStopAtMs = 0,
             connection = ConnectionState(conversation = ConversationState(reply = reply))
         )
     }

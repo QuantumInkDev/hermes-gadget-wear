@@ -168,9 +168,12 @@ class PcmCapture(private val context: Context) {
 private const val PREROLL_BYTES = 256000
 private const val PREROLL_PACKETS = 512
 
+/** Why a stream stopped by itself (not by [PcmPlayback.stop] or replacement). */
+enum class PlaybackStop { FOCUS_LOST, HEADPHONES, FELL_BEHIND, ERROR }
+
 class PcmPlayback(
     private val context: Context,
-    private val onInterrupted: () -> Unit,
+    private val onInterrupted: (PlaybackStop) -> Unit,
     private val onLevel: (Float) -> Unit = {},
     private val onFinished: () -> Unit = {},
     private val onOutputChanged: (PlaybackOutput) -> Unit = {}
@@ -199,6 +202,7 @@ class PcmPlayback(
     ) {
         val stopped = AtomicBoolean(false)
         val interruptionQueued = AtomicBoolean(false)
+        @Volatile var stopReason = PlaybackStop.ERROR
         val finishing = AtomicBoolean(false)
         val queuedBytes = AtomicInteger()
         // Holds what arrives before the AudioTrack exists. Starting the track goes through the main looper, which pet
@@ -253,7 +257,7 @@ class PcmPlayback(
                 if (change == AudioManager.AUDIOFOCUS_LOSS ||
                     change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
                 ) {
-                    interrupt(playback)
+                    interrupt(playback, PlaybackStop.FOCUS_LOST)
                 }
             }
             playback.focusListener = focusListener
@@ -288,7 +292,7 @@ class PcmPlayback(
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                        interrupt(playback)
+                        interrupt(playback, PlaybackStop.HEADPHONES)
                     }
                 }
             }
@@ -382,7 +386,7 @@ class PcmPlayback(
                 }
             }
         } catch (_: Exception) {
-            interrupt(playback)
+            interrupt(playback, PlaybackStop.ERROR)
         } finally {
             runCatching { decoder?.close() }
             playback.stopped.set(true)
@@ -446,7 +450,7 @@ class PcmPlayback(
                 false
             }
         }
-        if (failed) interrupt(playback)
+        if (failed) interrupt(playback, PlaybackStop.FELL_BEHIND)
     }
 
     fun finish() {
@@ -459,7 +463,7 @@ class PcmPlayback(
             }
             !playback.queue.offer(Packet.End)
         }
-        if (failed) interrupt(playback)
+        if (failed) interrupt(playback, PlaybackStop.FELL_BEHIND)
     }
 
     fun stop() {
@@ -468,12 +472,13 @@ class PcmPlayback(
         callbacks.post { complete(playback) }
     }
 
-    private fun interrupt(playback: Playback) {
+    private fun interrupt(playback: Playback, reason: PlaybackStop) {
         if (requested.get() !== playback ||
             !playback.interruptionQueued.compareAndSet(false, true)
         ) {
             return
         }
+        playback.stopReason = reason
         callbacks.post {
             if (active !== playback || requested.get() !== playback ||
                 playback.completed
@@ -514,7 +519,7 @@ class PcmPlayback(
 
         // A client callback may itself start another stream. Fence each subsequent notification.
         fun latest(): Boolean = generations.get() == playback.generation
-        if (interrupted && latest()) onInterrupted()
+        if (interrupted && latest()) onInterrupted(playback.stopReason)
         if (latest()) onLevel(0f)
         if (latest() && reportedOutput != PlaybackOutput.UNKNOWN) {
             reportedOutput = PlaybackOutput.UNKNOWN

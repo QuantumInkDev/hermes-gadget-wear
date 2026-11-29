@@ -240,7 +240,7 @@ class GadgetService : Service() {
         )
         playback = PcmPlayback(
             this,
-            onInterrupted = { connection?.report("Playback interrupted.") },
+            onInterrupted = { _ -> connection?.report("Playback interrupted.") },
             onLevel = { level -> mutableState.update { it.copy(playbackLevel = level) } },
             onFinished = {
                 mutableState.update { it.copy(speaking = false, playbackLevel = 0f) }
