@@ -1,0 +1,22 @@
+package dev.quantumink.hermesgadget.mobile.chat
+
+import dev.quantumink.hermesgadget.protocol.ConversationState
+
+/**
+ * The stock Quick chat's earlier turns for this visit. Memory only: callers hold the list in view state and drop it on
+ * hide, new session and profile change. Nothing here is written to disk or logged.
+ */
+internal object QuickChatHistory {
+    const val MAX_TURNS = 30
+    const val PICTURES_KEPT = 5
+
+    /** Appends [current] as a finished turn (never answerable), capped to [MAX_TURNS], pictures on the newest few only. */
+    fun archive(history: List<ConversationState>, current: ConversationState): List<ConversationState> {
+        if (current.transcript.isBlank() && current.reply.isBlank()) return history
+        val turns = (history + current.copy(prompt = null, canAnswer = false)).takeLast(MAX_TURNS)
+        val firstWithPicture = turns.size - PICTURES_KEPT
+        return turns.mapIndexed { index, turn ->
+            if (index < firstWithPicture && turn.picture != null) turn.copy(picture = null) else turn
+        }
+    }
+}

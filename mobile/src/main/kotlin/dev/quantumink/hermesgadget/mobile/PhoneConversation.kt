@@ -19,6 +19,7 @@ import dev.quantumink.hermesgadget.client.ReplayRecorder
 import dev.quantumink.hermesgadget.client.WalkingPreferences
 import dev.quantumink.hermesgadget.client.WalkingReply
 import dev.quantumink.hermesgadget.client.WalkingSpeech
+import dev.quantumink.hermesgadget.mobile.chat.QuickChatHistory
 import dev.quantumink.hermesgadget.protocol.CatalogPage
 import dev.quantumink.hermesgadget.protocol.ClientSpeech
 import dev.quantumink.hermesgadget.protocol.ConnectionObserver
@@ -85,7 +86,9 @@ data class PhoneConversationState(
     val relayDraft: String = "",
     /** Why the last spoken reply stopped by itself; cleared when the next playback starts, on a new session and on hide. */
     val playbackStop: PlaybackStop? = null,
-    val playbackStopAtMs: Long = 0
+    val playbackStopAtMs: Long = 0,
+    /** Earlier stock Quick chat turns of this visit, oldest first. Memory only; cleared on hide, new session, profile change. */
+    val visitTurns: List<ConversationState> = emptyList()
 ) {
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
@@ -952,7 +955,13 @@ class PhoneConversation @JvmOverloads constructor(
             return
         }
         val version = epoch
-        mutable.update { it.copy(sending = true, error = "") }
+        mutable.update {
+            it.copy(
+                sending = true,
+                error = "",
+                visitTurns = QuickChatHistory.archive(it.visitTurns, it.connection.conversation)
+            )
+        }
         socket.text(text).whenComplete { accepted, failure ->
             synchronized(this) {
                 if (active(version)) {
@@ -1018,7 +1027,12 @@ class PhoneConversation @JvmOverloads constructor(
             current.connection.conversation.mode != ConversationMode.LISTENING
         ) {
             recordingRequested = true
-            mutable.update { it.copy(error = "") }
+            mutable.update {
+                it.copy(
+                    error = "",
+                    visitTurns = QuickChatHistory.archive(it.visitTurns, it.connection.conversation)
+                )
+            }
             connection?.startRecording()
         } else {
             endRecordingAttempt()
@@ -1156,6 +1170,7 @@ class PhoneConversation @JvmOverloads constructor(
 
     @Synchronized fun cancel(newSession: Boolean = false) {
         connection?.cancel(newSession)
+        if (newSession) mutable.update { it.copy(visitTurns = emptyList()) }
     }
 
     @Synchronized fun stopPlayback() {
@@ -1224,6 +1239,7 @@ class PhoneConversation @JvmOverloads constructor(
             output = PlaybackOutput.UNKNOWN,
             playbackStop = null,
             playbackStopAtMs = 0,
+            visitTurns = emptyList(),
             connection = ConnectionState(conversation = ConversationState(reply = reply))
         )
     }
