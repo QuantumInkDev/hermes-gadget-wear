@@ -3,36 +3,29 @@ package dev.quantumink.hermesgadget.mobile
 import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import dev.quantumink.hermesgadget.mobile.chat.ActivityStrip
+import dev.quantumink.hermesgadget.mobile.chat.MessageBox
+import dev.quantumink.hermesgadget.mobile.chat.RecordingBar
+import dev.quantumink.hermesgadget.mobile.chat.UnavailableMic
+import dev.quantumink.hermesgadget.mobile.chat.VOICE_UNAVAILABLE_HERE
 import dev.quantumink.hermesgadget.protocol.relay.session.VoiceNotice
 import dev.quantumink.hermesgadget.protocol.relay.session.VoicePhase
 import kotlinx.coroutines.delay
@@ -87,8 +80,9 @@ internal const val VOICE_TYPE_INSTEAD =
 
 /**
  * The composer that replaces the stock controls inside a selected Relay conversation. It edits its own draft
- * ([PhoneConversationState.relayDraft]), never the stock chat's; the microphone appears only when this connection
- * negotiated Relay voice input, and what it records goes only to this conversation.
+ * ([PhoneConversationState.relayDraft]), never the stock chat's; the microphone works only when this connection
+ * negotiated Relay voice input, and what it records goes only to this conversation. Without voice the mic is greyed
+ * out and a tap says so ([explain]). Hold-to-talk is 0.2.7's: only the layout moved into [MessageBox].
  */
 @Composable
 internal fun RelayComposer(
@@ -97,7 +91,8 @@ internal fun RelayComposer(
     send: () -> Unit,
     modifier: Modifier = Modifier,
     speaker: String = "Hermes",
-    voice: RelayVoiceControls? = null
+    voice: RelayVoiceControls? = null,
+    explain: (String) -> Unit = {}
 ) {
     val relay = state.relay
     val view = relay.voice
@@ -124,59 +119,11 @@ internal fun RelayComposer(
     }
     val speaking = state.speaking || state.preparingSpeech || view.speaking
     Column(
-        modifier.fillMaxWidth().padding(16.dp),
+        modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (speaking && !recording) {
-            AudioWaveform(state.playbackLevel, "Response")
-            if (voice != null) TextButton(voice.stopVoice) { Text("Stop voice") }
-        }
-        if (recording) {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    IconButton({
-                        if (gesture.cancel() != null) voice.cancel()
-                        holding = false
-                    }) {
-                        Icon(painterResource(R.drawable.ic_voice_cancel), "Cancel recording")
-                    }
-                    Column {
-                        val elapsed = state.recordingStartedAt?.let {
-                            ((now - it) / 1000).coerceAtLeast(0)
-                        }
-                        Text(
-                            elapsed?.let { "%d:%02d".format(it / 60, it % 60) } ?: "0:00",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                        Text(
-                            if (elapsed == null) "Starting…" else "Recording",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    key(owner) {
-                        AudioWaveform(
-                            if (state.recordingStartedAt == null) 0f else state.relayLevel,
-                            "Microphone",
-                            Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        } else {
-            OutlinedTextField(
-                state.relayDraft,
-                draft,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Message to $speaker") },
-                enabled = relay.canSend && !state.sending,
-                maxLines = 4
-            )
-        }
+        if (!recording) ActivityStrip(state, speaking, voice?.stopVoice)
+        // Problems show as a short note above the box.
         if (state.error.isNotBlank()) {
             Text(
                 state.error,
@@ -184,17 +131,27 @@ internal fun RelayComposer(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             )
         }
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    send,
-                    enabled = relay.canSend && !state.sending && state.relayDraft.isNotBlank() &&
-                        !recording
-                ) { Text("Send") }
+        MessageBox(
+            state.relayDraft,
+            draft,
+            "Message $speaker",
+            recording,
+            sendEnabled = relay.canSend && !state.sending && state.relayDraft.isNotBlank() && !recording,
+            send = send,
+            recordingBar = { barModifier ->
+                RecordingBar(
+                    state.recordingStartedAt,
+                    now,
+                    state.relayLevel,
+                    owner,
+                    {
+                        if (gesture.cancel() != null) voice?.cancel()
+                        holding = false
+                    },
+                    barModifier
+                )
+            },
+            mic = {
                 if (offered) {
                     VoiceRecordButton(
                         owner,
@@ -209,9 +166,12 @@ internal fun RelayComposer(
                         voice.cancel,
                         { holding = it }
                     )
+                } else {
+                    UnavailableMic { explain(VOICE_UNAVAILABLE_HERE) }
                 }
-            }
-        }
+            },
+            fieldEnabled = relay.canSend && !state.sending
+        )
         if (offered) {
             Text(
                 voiceStatusText(

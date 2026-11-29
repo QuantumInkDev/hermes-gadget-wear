@@ -1,0 +1,178 @@
+package dev.quantumink.hermesgadget.mobile.chat
+
+import dev.quantumink.hermesgadget.client.PlaybackStop
+import dev.quantumink.hermesgadget.protocol.Card
+import dev.quantumink.hermesgadget.protocol.ConversationState
+import dev.quantumink.hermesgadget.protocol.Prompt
+import dev.quantumink.hermesgadget.protocol.relay.HistoryRole
+import dev.quantumink.hermesgadget.protocol.relay.session.RetainedMessage
+import dev.quantumink.hermesgadget.protocol.relay.session.RetainedRole
+import dev.quantumink.hermesgadget.protocol.relay.session.TranscriptLine
+import dev.quantumink.hermesgadget.protocol.relay.session.TurnView
+import dev.quantumink.hermesgadget.protocol.relay.state.TurnStatus
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChatThreadTest {
+    private fun exchange(n: Int) = ConversationState(transcript = "question $n", reply = "answer $n")
+
+    private fun kinds(rows: List<ThreadRow>) = rows.map {
+        when (it) {
+            is ThreadRow.Mine -> "you:" + it.text
+            is ThreadRow.QuickReply -> "bot:" + if (it.showText) it.state.reply else ""
+            is ThreadRow.SavedReply -> "bot:" + it.line.text
+            is ThreadRow.CopyReply -> "bot:" + it.text
+            is ThreadRow.Approval -> "approval"
+            is ThreadRow.Pairing -> "pairing"
+        }
+    }
+
+    @Test fun quickChatShowsArchivedTurnsThenTheLiveExchange() {
+        val rows = quickChatRows(listOf(exchange(1), exchange(2)), exchange(3))
+        assertEquals(
+            listOf("you:question 1", "bot:answer 1", "you:question 2", "bot:answer 2", "you:question 3", "bot:answer 3"),
+            kinds(rows)
+        )
+        assertTrue((rows.last() as ThreadRow.QuickReply).live)
+        assertFalse((rows[1] as ThreadRow.QuickReply).live)
+    }
+
+    @Test fun liveExchangeAlreadyArchivedIsNotDrawnTwice() {
+        // A rejected send archives the exchange but leaves the live state unchanged.
+        val live = exchange(1)
+        val archived = QuickChatHistory.archive(emptyList(), live)
+        assertEquals(listOf("you:question 1", "bot:answer 1"), kinds(quickChatRows(archived, live)))
+    }
+
+    @Test fun previousReplyKeptByANewTurnIsNotRepeated() {
+        val before = exchange(1)
+        val archived = QuickChatHistory.archive(emptyList(), before)
+        // A typed send clears the transcript and starts a new revision, but the old reply stays until the new one.
+        val thinking = before.copy(transcript = "", replyRevision = ConversationState().replyRevision, replyChanging = true)
+        assertEquals(listOf("you:question 1", "bot:answer 1"), kinds(quickChatRows(archived, thinking)))
+        val answered = thinking.copy(transcript = "question 2", reply = "answer 2", replyChanging = false)
+        assertEquals(
+            listOf("you:question 1", "bot:answer 1", "you:question 2", "bot:answer 2"),
+            kinds(quickChatRows(archived, answered))
+        )
+    }
+
+    @Test fun archivedTurnRepeatingThePreviousReplyShowsOnlyItsQuestion() {
+        val first = exchange(1)
+        val failedTurn = first.copy(transcript = "question 2", replyRevision = ConversationState().replyRevision)
+        val rows = quickChatRows(listOf(first, failedTurn), ConversationState())
+        assertEquals(listOf("you:question 1", "bot:answer 1", "you:question 2"), kinds(rows))
+    }
+
+    @Test fun cardIsShownOnceUntilANewOneArrives() {
+        val card = Card("Draft", "Body", null)
+        val first = exchange(1).copy(card = card)
+        val next = exchange(2).copy(card = card)
+        val rows = quickChatRows(listOf(first), next).filterIsInstance<ThreadRow.QuickReply>()
+        assertEquals(card, rows[0].card)
+        assertNull(rows[1].card)
+        val fresh = Card("Draft", "Body", null)
+        assertEquals(fresh, quickChatRows(listOf(first), next.copy(card = fresh)).filterIsInstance<ThreadRow.QuickReply>()[1].card)
+    }
+
+    @Test fun liveExchangeKeepsItsKeyWhenArchived() {
+        val live = exchange(1)
+        val before = quickChatRows(emptyList(), live).map { it.key }
+        val after = quickChatRows(QuickChatHistory.archive(emptyList(), live), ConversationState()).map { it.key }
+        assertEquals(before, after)
+    }
+
+    @Test fun emptyQuickChatHasNoRows() {
+        assertTrue(quickChatRows(emptyList(), ConversationState()).isEmpty())
+    }
+
+    private fun turn(id: String, text: String, preview: String = text, status: TurnStatus = TurnStatus.SENDING) =
+        TurnView(id, status, preview, 0L, false, false, false, false, text, 10L)
+
+    @Test fun savedThreadMapsLinesAndOutbox() {
+        val items = listOf(
+            ThreadItem.Line(TranscriptLine("u1", HistoryRole.USER, "Hello", 1), answered = true),
+            ThreadItem.Line(TranscriptLine("a1", HistoryRole.ASSISTANT, "Hi there", 2)),
+            ThreadItem.Outbox(turn("r1", "Move it to Friday"), BubbleStatus("Sending…", emptyList()))
+        )
+        val rows = savedRows(items)
+        assertEquals(listOf("you:Hello", "bot:Hi there", "you:Move it to Friday"), kinds(rows))
+        assertTrue((rows[0] as ThreadRow.Mine).answered)
+        assertEquals("Sending…", (rows[2] as ThreadRow.Mine).status?.text)
+        assertEquals(listOf("line-u1", "line-a1", "turn-r1"), rows.map { it.key })
+    }
+
+    @Test fun outboxWithoutTextFallsBackToPreviewThenRemoved() {
+        val status = BubbleStatus("Not sent", emptyList())
+        val rows = savedRows(
+            listOf(
+                ThreadItem.Outbox(turn("r1", "", preview = "Short preview"), status),
+                ThreadItem.Outbox(turn("r2", "", preview = ""), status)
+            )
+        )
+        assertEquals(listOf("you:Short preview", "you:(removed)"), kinds(rows))
+    }
+
+    @Test fun phoneCopyIsMineAndCopyReplies() {
+        val rows = phoneCopyRows(
+            listOf(
+                RetainedMessage("m1", RetainedRole.USER, "Question", 1),
+                RetainedMessage("m2", RetainedRole.ASSISTANT, "Answer", 2)
+            )
+        )
+        assertEquals(listOf("you:Question", "bot:Answer"), kinds(rows))
+    }
+
+    @Test fun repeatedKeysAreMadeUnique() {
+        val rows = uniqueKeys(
+            savedRows(
+                listOf(
+                    ThreadItem.Line(TranscriptLine("same", HistoryRole.USER, "One", 1)),
+                    ThreadItem.Line(TranscriptLine("same", HistoryRole.ASSISTANT, "Two", 2)),
+                    ThreadItem.Line(TranscriptLine("same", HistoryRole.USER, "Three", 3))
+                )
+            )
+        )
+        assertEquals(3, rows.map { it.key }.toSet().size)
+        assertEquals("line-same", rows[0].key)
+        assertEquals(listOf("you:One", "bot:Two", "you:Three"), kinds(rows))
+    }
+
+    @Test fun signatureChangesWithNewOrGrowingContentOnly() {
+        val base = quickChatRows(emptyList(), exchange(1))
+        val same = quickChatRows(emptyList(), exchange(1).copy(level = .5f))
+        assertEquals(threadSignature(base), threadSignature(same))
+        val growing = quickChatRows(emptyList(), exchange(1).copy(reply = "answer 1, and more"))
+        assertNotEquals(threadSignature(base), threadSignature(growing))
+        val asking = base + ThreadRow.Approval(Prompt("p1", "Send?", "Send the email?", 0L, null), false)
+        assertNotEquals(threadSignature(base), threadSignature(asking))
+        assertEquals("", threadSignature(emptyList()))
+    }
+
+    @Test fun outboxStatusChangeIsNewContent() {
+        val sending = savedRows(listOf(ThreadItem.Outbox(turn("r1", "Hi"), BubbleStatus("Sending…", emptyList()))))
+        val answered = savedRows(listOf(ThreadItem.Outbox(turn("r1", "Hi"), BubbleStatus("Answered", emptyList()))))
+        assertNotEquals(threadSignature(sending), threadSignature(answered))
+    }
+
+    @Test fun taskCountUsesTodaysWords() {
+        assertEquals("Working: 2, needs input elsewhere: 1", taskCountText(2, 1))
+        assertEquals("Working: 0, needs input elsewhere: 3", taskCountText(0, 3))
+        assertEquals("Working: 1, needs input elsewhere: 0", taskCountText(1, null))
+        assertNull(taskCountText(0, 0))
+        assertNull(taskCountText(null, 4))
+    }
+
+    @Test fun playbackStopLineShowsForSixSeconds() {
+        assertEquals(playbackStopText(PlaybackStop.HEADPHONES), playbackStopLine(PlaybackStop.HEADPHONES, 1_000, 1_000))
+        assertEquals(playbackStopText(PlaybackStop.FOCUS_LOST), playbackStopLine(PlaybackStop.FOCUS_LOST, 1_000, 6_999))
+        assertNull(playbackStopLine(PlaybackStop.FOCUS_LOST, 1_000, 7_000))
+        assertNull(playbackStopLine(null, 1_000, 1_000))
+        // A clock that went backwards never shows a stale reason.
+        assertNull(playbackStopLine(PlaybackStop.ERROR, 5_000, 4_000))
+    }
+}
