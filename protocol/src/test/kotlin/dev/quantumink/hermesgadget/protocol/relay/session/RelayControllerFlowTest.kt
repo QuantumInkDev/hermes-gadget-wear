@@ -155,6 +155,25 @@ class RelayControllerFlowTest {
         assertTrue(fx.ui.transcript.isEmpty())
     }
 
+    @Test fun turnViewCarriesFullTextAndSentTime() {
+        val fx = ControllerFixture()
+        fx.enable()
+        fx.connect()
+        fx.listAnd(Dto.summary())
+        fx.controller.select(Dto.conversation.value)
+        fx.run()
+        fx.attachTo(Dto.binding(1))
+        val long = "Ada asks: " + "x".repeat(600)
+        fx.controller.send(long) { }
+        fx.run()
+        val submit = fx.frames("relay.turn.submit").single()
+        val requestId = RequestId.of(submit.params["request_id"]!!.jsonPrimitive.content)!!
+        val view = fx.ui.turns.single()
+        assertEquals(long, view.text)
+        assertEquals(dev.quantumink.hermesgadget.protocol.relay.state.RequestIds.timestampMs(requestId), view.sentAtMs)
+        assertFalse(view.toString().contains("Ada"))
+    }
+
     @Test fun eventsDeliverTheAnswerWithoutDuplicatesAndMoveOnlyTheCommittedCursor() {
         val fx = ControllerFixture()
         fx.enable()

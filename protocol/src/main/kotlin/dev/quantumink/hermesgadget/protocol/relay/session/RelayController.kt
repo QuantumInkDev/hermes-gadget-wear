@@ -5724,7 +5724,9 @@ class RelayController(
                     canCheck,
                     canResend,
                     idle,
-                    previousProfile = !mine
+                    previousProfile = !mine,
+                    text = if (contentBlocked) "" else entry.text.orEmpty(),
+                    sentAtMs = RequestIds.timestampMs(entry.key.requestId)
                 )
             )
         }

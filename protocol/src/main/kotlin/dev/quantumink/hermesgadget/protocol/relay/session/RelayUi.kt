@@ -119,7 +119,11 @@ data class TurnView(
     /** The user may stop tracking this turn (it may still run on the server). */
     val canAbandon: Boolean,
     /** The turn belongs to an earlier profile epoch and can only be cleared. */
-    val previousProfile: Boolean = false
+    val previousProfile: Boolean = false,
+    /** The full turn text (empty when content is blocked or not held). Never logged: [toString] redacts it. */
+    val text: String = "",
+    /** Server-time ms the turn was minted: the timestamp inside its UUIDv7 request id. */
+    val sentAtMs: Long = 0L
 ) {
     override fun toString(): String = "TurnView($requestId, $status, redacted)"
 }
