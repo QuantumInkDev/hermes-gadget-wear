@@ -260,7 +260,10 @@ class MainActivity : ComponentActivity() {
         navigation.cancel()
         speechNavigation.cancel()
         started = false
-        conversation.hide()
+        // Rotation, a theme or font change and split screen recreate the activity, not the chat: the ViewModel keeps the
+        // visit, its Undo window (nothing is sent early) and its history. A press in progress is cancelled by its button
+        // leaving the old composition, as when the gesture is lost.
+        if (!isChangingConfigurations) conversation.hide()
         getSystemService(android.net.ConnectivityManager::class.java)
             .unregisterNetworkCallback(catalogNetwork)
         super.onStop()
