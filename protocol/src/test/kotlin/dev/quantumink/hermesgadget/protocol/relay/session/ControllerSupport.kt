@@ -187,11 +187,13 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
         val correlation: CorrelationId,
         val call: RelayCall<*>,
         val deliver: (RelayCallResult<Nothing>) -> Unit,
-        val frame: (kotlinx.serialization.json.JsonObject) -> Unit
+        val frame: (kotlinx.serialization.json.JsonObject) -> Unit,
+        /** The caller's send permit ([RelayTransport.callGuarded]); production rechecks it at every fence. */
+        val permit: () -> Boolean = { true }
     ) {
         var answered = false
 
-        /** The connection thread has put it on the wire (see [ScriptedTransport.written]); before that a fence refuses it. */
+        /** The connection thread has put it on the wire (see [ScriptedTransport.written]). */
         var written = false
         val method: String get() = call.method.wire
         val params: JsonObject get() = paramsOf(call)
@@ -208,23 +210,42 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
     val fenced = ArrayList<String>()
     var fences = 0
 
+    /**
+     * Methods already written when a scope fence refused them: the server may have applied them, but the phone never
+     * sees the answer (`RelayChannel.refuseObsolete`). They stay in [sent].
+     */
+    val refusedInFlight = ArrayList<String>()
+
     /** The connection thread caught up: everything queued so far is on the wire. */
     fun written() {
         for (call in sent) call.written = true
     }
 
     /**
-     * The production fence (DirectConnection): the scope moves synchronously on the controller thread, and a call the
-     * controller queued in the SAME task is checked against it on the connection thread later, so it is refused and never
-     * written. (Calls already written are left to the test to answer.)
+     * The production fence (DirectConnection): the scope moves synchronously on the controller thread, and every call
+     * asked for under the old scope and not answered yet is refused on the connection thread. One the controller queued
+     * in the SAME task is refused and never written ([fenced]); one already written loses its answer ([refusedInFlight]).
      */
-    override fun invalidatePending() {
+    override fun invalidatePending() = fence { false }
+
+    /**
+     * The open conversation's fence: as [invalidatePending], but profile metadata (`relay.conversation.update`,
+     * `relay.conversation.delete`) stays in flight unless its own permit was withdrawn.
+     */
+    override fun invalidateConversationScope() = fence { it.call.method.isProfileMetadata && it.permit() }
+
+    private fun fence(kept: (Sent) -> Boolean) {
         fences++
-        val refused = sent.filter { !it.written && !it.answered }
-        sent.removeAll(refused.toSet())
+        val refused = sent.filter { !it.answered && !kept(it) }
+        sent.removeAll(refused.filter { !it.written }.toSet())
         for (call in refused) {
-            fenced.add(call.method)
-            log.add("fenced:" + call.method)
+            if (call.written) {
+                refusedInFlight.add(call.method)
+                log.add("refused:" + call.method)
+            } else {
+                fenced.add(call.method)
+                log.add("fenced:" + call.method)
+            }
             call.answered = true
             call.deliver(RelayCallResult.Refused(RelayRefusal.SCOPE_REPLACED))
         }
@@ -236,6 +257,27 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
         correlation: CorrelationId,
         call: RelayCall<R>,
         timeoutMs: Long,
+        handler: (RelayCallResult<R>) -> Unit
+    ) = record(correlation, call, { true }, handler)
+
+    override fun <R : Any> callGuarded(
+        correlation: CorrelationId,
+        call: RelayCall<R>,
+        timeoutMs: Long,
+        permit: () -> Boolean,
+        handler: (RelayCallResult<R>) -> Unit
+    ) {
+        if (permit()) {
+            record(correlation, call, permit, handler)
+        } else {
+            handler(RelayCallResult.Refused(RelayRefusal.SCOPE_REPLACED))
+        }
+    }
+
+    private fun <R : Any> record(
+        correlation: CorrelationId,
+        call: RelayCall<R>,
+        permit: () -> Boolean,
         handler: (RelayCallResult<R>) -> Unit
     ) {
         log.add("send:" + call.method.wire)
@@ -259,7 +301,8 @@ internal class ScriptedTransport(val log: MutableList<String>) : RelayTransport 
                             call.interpret(correlation, RelayEnvelope.decodeFrame(text))
                         )
                     )
-                }
+                },
+                permit
             )
         )
         onSend(sent.last())

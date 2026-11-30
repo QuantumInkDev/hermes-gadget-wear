@@ -122,6 +122,9 @@ class DirectConnection(
     private val actions = WatchActions.manifest(availableActions)
     private val relayScopeLock = Any()
     private val relayScope = java.util.concurrent.atomic.AtomicLong()
+
+    /** The open conversation's fence ([RelayTransport.invalidateConversationScope]); [relayScope] fences everything. */
+    private val conversationScope = java.util.concurrent.atomic.AtomicLong()
     private val relayChannel = relay?.let { RelayChannel(it.listener, it.monotonicNanos) }
     private val helloCapabilities =
         if (relayChannel != null) RelayNegotiation.withRelay(capabilities) else capabilities
@@ -150,6 +153,10 @@ class DirectConnection(
                 handler: (RelayCallResult<R>) -> Unit
             ) {
                 val scope = relayScope.get()
+                // Metadata names no binding: a change of the open conversation never makes it obsolete.
+                val conversation = if (call.method.isProfileMetadata) null else conversationScope.get()
+                fun current() = scope == relayScope.get() &&
+                    (conversation == null || conversation == conversationScope.get()) && permit()
                 submit(
                     {
                         channel.callScoped(
@@ -159,11 +166,10 @@ class DirectConnection(
                             now(),
                             { text ->
                                 synchronized(relayScopeLock) {
-                                    scope == relayScope.get() && permit() &&
-                                        relaySend(text)
+                                    current() && relaySend(text)
                                 }
                             },
-                            { scope == relayScope.get() && permit() },
+                            { current() },
                             handler
                         )
                     },
@@ -175,6 +181,13 @@ class DirectConnection(
                 synchronized(relayScopeLock) {
                     relayScope.incrementAndGet()
                 } // synchronous fence before queue drain
+                submit({ channel.refuseObsolete() }, {})
+            }
+
+            override fun invalidateConversationScope() {
+                synchronized(relayScopeLock) {
+                    conversationScope.incrementAndGet()
+                } // synchronous fence before queue drain; metadata calls are not bound to it
                 submit({ channel.refuseObsolete() }, {})
             }
 

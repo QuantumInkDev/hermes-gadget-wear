@@ -852,6 +852,13 @@ class RelayController(
     private var metadataSending: RequestId? = null
 
     /**
+     * The send permit of the edit or delete in flight. Metadata stays in flight across a change of the open conversation
+     * ([RelayTransport.invalidateConversationScope]), so Stop tracking withdraws only that one call: not yet written, it
+     * never leaves. Read from the connection thread.
+     */
+    private var metadataPermit: java.util.concurrent.atomic.AtomicBoolean? = null
+
+    /**
      * One delete the user asked for that is not written yet. Memory only, never persisted: if the process dies first,
      * nothing was sent and the row comes back on the next list. [revision] is the row the user saw.
      */
@@ -869,21 +876,38 @@ class RelayController(
     private val deleteQueue = ArrayDeque<QueuedDelete>()
 
     /**
-     * Queued deletes dropped without ever being sent (the screen was hidden, a boundary was crossed, the queue could
-     * not be written, a selection could not be released). Memory only; survives [hide]; reset by a new delete batch or
+     * Deletes the user asked for that were never sent (the screen was hidden, a boundary was crossed, the queue could
+     * not be written, a selection could not be released, the phone could not hand the batch over), per profile: keyed
+     * by [EnrollmentRecord.endpointKey], so another profile's chat never shows them and they show again on return.
+     * Memory only; survives [hide] and profile switches; reset for one profile by its next delete batch or
      * [acknowledgeDeletesNotSent].
      */
-    private var deletesNotSent = 0
+    private val deletesNotSent = LinkedHashMap<String, Int>()
 
-    /** Empties the queue and counts every entry that was never sent, so the user is told. */
+    private fun countNotSent(endpointKey: String, count: Int = 1) {
+        if (count <= 0) return
+        deletesNotSent[endpointKey] = (deletesNotSent[endpointKey] ?: 0) + count
+        while (deletesNotSent.size > MAX_NOT_SENT_PROFILES) deletesNotSent.remove(deletesNotSent.keys.first())
+    }
+
+    /** Empties the queue and counts every entry that was never sent for its own profile, so the user is told. */
     private fun dropDeletes() {
-        deletesNotSent += deleteQueue.size
+        for (queued in deleteQueue) countNotSent(queued.namespace.endpointKey)
         deleteQueue.clear()
     }
 
-    /** The user saw the "conversations weren't deleted" notice. */
+    /** The user saw this profile's "conversations weren't deleted" notice. Other profiles keep theirs. */
     fun acknowledgeDeletesNotSent() = post {
-        deletesNotSent = 0
+        identity?.let { deletesNotSent.remove(it.endpointKey) }
+        publish()
+    }
+
+    /**
+     * Deletes of [endpointUrl]'s profile that never reached this controller: the phone refused to hand the committed
+     * batch over (its foreground lease was gone). Counted like any other delete that was not sent; nothing is sent.
+     */
+    fun noteDeletesNotSent(endpointUrl: String, count: Int) = post {
+        countNotSent(EnrollmentRecord.endpointKey(endpointUrl), count)
         publish()
     }
 
@@ -1171,7 +1195,7 @@ class RelayController(
         if (record.createIntent == null) return@post
         if (commitSection(withRecord(record.copy(createIntent = null)))) {
             createOperation++
-            transport?.invalidatePending()
+            transport?.invalidateConversationScope()
             createTimer?.cancel()
             createTimer = null
             createHalted = false
@@ -1585,9 +1609,14 @@ class RelayController(
             }
             base.withoutIntent(intent)
         } ?: return@post publish()
-        transport?.invalidatePending()
-        // Another edit or delete still in flight keeps the single flight; only the abandoned one ends here.
-        if (metadataSending == intent.requestId) metadataSending = null
+        // Another edit or delete still in flight keeps the single flight and stays on the wire; only the abandoned one
+        // ends here. Its call is withdrawn before the fence, so the fence refuses it (metadata outlives it otherwise).
+        if (metadataSending == intent.requestId) {
+            metadataPermit?.set(false)
+            metadataPermit = null
+            metadataSending = null
+        }
+        transport?.invalidateConversationScope()
         if (commitSection(section) && intent.status == MetadataStatus.RETIRED) evictOwed()
         pumpDeletes()
         publish()
@@ -1604,8 +1633,12 @@ class RelayController(
     }
 
     private fun queueDeletes(conversationIds: List<String>) {
-        val owner = namespace() ?: return publish()
-        deletesNotSent = 0 // a new batch starts the count over
+        val owner = namespace() ?: run {
+            // No saved-conversation scope to queue them in: the user asked, and none of them is sent.
+            identity?.let { countNotSent(it.endpointKey, conversationIds.distinct().size) }
+            return publish()
+        }
+        deletesNotSent.remove(owner.endpointKey) // a new batch starts this profile's count over
         val blockOf = deleteRules(phase())
         val wanted = LinkedHashMap<String, Long>()
         val seen = HashSet<String>()
@@ -1620,13 +1653,13 @@ class RelayController(
             if (item != null && blockOf(item) == DeleteBlock.NONE) {
                 wanted[raw] = item.revision
             } else {
-                deletesNotSent++ // blocked, unknown or not listed: the user asked and it was not sent
+                countNotSent(owner.endpointKey) // blocked, unknown or not listed: the user asked and it was not sent
             }
         }
         val selected = record()?.selectedConversationId
         if (selected != null && selected.value in wanted && !leftBeforeDelete(selected)) {
             wanted.remove(selected.value) // the selection could not be released; that one is not deleted
-            deletesNotSent++
+            countNotSent(owner.endpointKey)
         }
         for ((raw, revision) in wanted) {
             val id = ConversationId.of(raw) ?: continue
@@ -1768,7 +1801,7 @@ class RelayController(
                 delete = true
             )
             if (!sendMetadata(intent)) {
-                deletesNotSent++ // this one was taken off the queue and never sent
+                countNotSent(next.namespace.endpointKey) // this one was taken off the queue and never sent
                 dropDeletes() // the refused write set its own notice; the rows come back
                 return
             }
@@ -1823,11 +1856,13 @@ class RelayController(
         listing = false
         cacheReview = null
         metadataSending = intent.requestId
+        val permit = java.util.concurrent.atomic.AtomicBoolean(true)
+        metadataPermit = permit
         if (intent.delete) {
-            requestDelete(intent)
+            requestDelete(intent, permit::get)
             return true
         }
-        request(intent.call()) { result ->
+        request(intent.call(), permit = permit::get) { result ->
             if (baseSection().intents.none {
                     it.namespace == intent.namespace &&
                         it.requestId == intent.requestId
@@ -1909,8 +1944,8 @@ class RelayController(
      * The answer to one canonical delete. Accepted: the row is gone for good and its phone copy is evicted. Anything
      * else keeps the intent with a distinct status and shows the row again; nothing is ever resent by itself.
      */
-    private fun requestDelete(intent: MetadataIntent) {
-        request(intent.deleteCall()) { result ->
+    private fun requestDelete(intent: MetadataIntent, permit: () -> Boolean) {
+        request(intent.deleteCall(), permit = permit) { result ->
             if (baseSection().intents.none {
                     it.namespace == intent.namespace &&
                         it.requestId == intent.requestId
@@ -2110,7 +2145,7 @@ class RelayController(
         if (!commitSection(section)) return@post publish()
         // Consume before erase, so a duplicate cannot reuse the confirmation.
         cacheReview = null
-        transport?.invalidatePending()
+        transport?.invalidateConversationScope()
         flow++
         token = null
         attaching = false
@@ -3407,7 +3442,7 @@ class RelayController(
      * grant may have changed) and the continuing session attaches again. Nothing is resubmitted by this.
      */
     private fun reattach() {
-        transport?.invalidatePending()
+        transport?.invalidateConversationScope()
         val scope = scope()
         val rt = runtime
         token = null
@@ -4043,7 +4078,7 @@ class RelayController(
         ) {
             return publish()
         }
-        transport?.invalidatePending()
+        transport?.invalidateConversationScope()
         flow++
         val mine = flow
         attaching = true
@@ -4179,7 +4214,7 @@ class RelayController(
 
     private fun leaveConversation() {
         cacheReview = null
-        transport?.invalidatePending()
+        transport?.invalidateConversationScope()
         voiceSelectionChanged() // after the fence, so its discard and speech stop are written
         val record = record() ?: return
         val bound = token
@@ -5039,7 +5074,7 @@ class RelayController(
         val record = record() ?: return
         val selected = owner == namespace() && record.selectedConversationId == target
         if (selected) {
-            transport?.invalidatePending()
+            transport?.invalidateConversationScope()
             voiceSelectionChanged() // after the fence, so its discard and speech stop are written
             pollTimer?.cancel()
             flow++
@@ -5806,7 +5841,8 @@ class RelayController(
     /**
      * Selection change, leave or deletion: a recording is cancelled (and discarded on the server), speech of the old
      * conversation stops, and an untaken draft of it is dropped. Call it AFTER the caller's scope fence
-     * (`invalidatePending`): a discard or `speak.stop` written before the fence is refused by it and never leaves.
+     * (`invalidateConversationScope`): a discard or `speak.stop` written before the fence is refused by it and never
+     * leaves.
      */
     private fun voiceSelectionChanged() {
         liveCapture?.let {
@@ -6074,6 +6110,10 @@ class RelayController(
         val scope = scope()
         val at = now()
         val bound = token
+        // The conversation the chat shows: the bound one, or while attaching (no binding yet) the selected one. Then
+        // only its own turns are published, never this profile's turns of another conversation.
+        val shown = bound?.conversationId
+            ?: record()?.selectedConversationId?.takeIf { attaching }
         val views = ArrayList<TurnView>()
         for (entry in rt.ledger.entries) {
             val owner = entry.key.conversation.enrollment
@@ -6083,7 +6123,7 @@ class RelayController(
             if (!mine && !sameEnrollment) continue
             val inConversation =
                 bound != null && entry.key.conversation.conversationId == bound.conversationId
-            if (mine && !inConversation && bound != null) continue
+            if (mine && shown != null && entry.key.conversation.conversationId != shown) continue
             val contentBlocked = (durableRemovals() + listOfNotNull(undurableDeletion)).any {
                 it.namespace.endpointKey == owner.relay.endpointKey &&
                     it.namespace.profileId == owner.relay.profileId.value &&
@@ -6234,7 +6274,7 @@ class RelayController(
             refreshOwed =
             scope != null && runtime?.delivery(scope)?.refreshOwed?.isNotEmpty() == true,
             notice = notice,
-            deletesNotSent = deletesNotSent,
+            deletesNotSent = identity?.let { deletesNotSent[it.endpointKey] } ?: 0,
             deleteWorkPending = deleteWorkPending(),
             unsaved = unsaved,
             contentEvictionPending = evictionPending(phase, scope),
@@ -6313,6 +6353,9 @@ class RelayController(
 
         /** The stored metadata intent slots ([ControllerSection.intents]); edits and deletes share them. */
         const val MAX_METADATA_INTENTS = 16
+
+        /** Profiles whose "weren't deleted" count is kept in memory at once; the oldest is forgotten first. */
+        const val MAX_NOT_SENT_PROFILES = 32
 
         /** A delete is refused while this phone has a turn in one of these states there. */
         val UNFINISHED_TURNS = setOf(

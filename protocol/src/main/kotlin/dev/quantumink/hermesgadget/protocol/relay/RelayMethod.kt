@@ -58,6 +58,13 @@ enum class RelayMethod(
     /** The two remote-wake methods; like O5 they answer with the first nine stable error codes only. */
     val isWake: Boolean get() = wire.startsWith("wake.")
 
+    /**
+     * Profile-scoped metadata (rename/bookmark and canonical delete): the call names a conversation id and the row's
+     * revision, never a binding, so a change of the open conversation does not make it obsolete
+     * ([RelayTransport.invalidateConversationScope]).
+     */
+    val isProfileMetadata: Boolean get() = this == CONVERSATION_UPDATE || this == CONVERSATION_DELETE
+
     companion object {
         private val byWire: Map<String, RelayMethod> = entries.associateBy { it.wire }
 

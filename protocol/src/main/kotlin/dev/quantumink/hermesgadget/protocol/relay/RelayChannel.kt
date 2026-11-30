@@ -148,8 +148,19 @@ interface RelayTransport {
      */
     fun refreshInfo(handler: (RelayCallResult<Info>) -> Unit)
 
-    /** Invalidate delayed frames of the previous controller scope before selection, leave, hide or replacement. */
+    /**
+     * Invalidate delayed frames of the previous controller scope before hide, replacement or a changed profile: every
+     * call queued or in flight before it ends [RelayCallResult.Refused] with [RelayRefusal.SCOPE_REPLACED].
+     */
     fun invalidatePending() = Unit
+
+    /**
+     * The open conversation changes (select, attach, leave, a dropped create, a retired binding): as [invalidatePending],
+     * except that profile-scoped metadata calls ([RelayMethod.isProfileMetadata]) stay in flight. They name no binding,
+     * and their answer must still arrive: a delete refused here would show "not confirmed" although the server applied
+     * it. A transport that cannot tell them apart fences everything.
+     */
+    fun invalidateConversationScope() = invalidatePending()
 
     /**
      * Canonical voice (design §4.1 layer 4): after `relay.voice.info` succeeded on socket [generation], channel-5 binary

@@ -174,6 +174,41 @@ class RelayControllerFlowTest {
         assertFalse(view.toString().contains("Ada"))
     }
 
+    /** While a conversation loads (no binding yet) the chat already shows it: never this profile's other turns. */
+    @Test fun attachingShowsOnlyTheSelectedConversationsTurns() {
+        val fx = ControllerFixture()
+        fx.enable()
+        fx.connect()
+        fx.listAnd(Dto.summary(), Dto.summary(Dto.otherConversation, "Other"))
+        fx.controller.select(Dto.conversation.value)
+        fx.run()
+        fx.attachTo(Dto.binding(1))
+        fx.controller.send("hello from A") { }
+        fx.run()
+        val submit = fx.frames("relay.turn.submit").single()
+        val requestId = RequestId.of(submit.params["request_id"]!!.jsonPrimitive.content)!!
+        fx.transport.reply(submit, Dto.receipt(requestId, ReceiptStatus.QUEUED).toWire())
+        fx.run()
+        assertEquals(listOf("hello from A"), fx.ui.turns.map { it.text })
+        fx.controller.select(Dto.otherConversation.value)
+        fx.run()
+        assertEquals(RelayPhase.ATTACHING, fx.ui.phase)
+        assertEquals(Dto.otherConversation.value, fx.ui.selected!!.id)
+        assertTrue(fx.ui.turns.toString(), fx.ui.turns.isEmpty())
+        fx.attachTo(Dto.binding(2, conversation = Dto.otherConversation))
+        assertEquals(RelayPhase.SELECTED, fx.ui.phase)
+        assertTrue(fx.ui.turns.isEmpty())
+        // Outside every conversation the list still shows it ("Your messages"), and its own conversation does too.
+        fx.controller.leave()
+        fx.run()
+        assertEquals(RelayPhase.READY, fx.ui.phase)
+        assertEquals(listOf("hello from A"), fx.ui.turns.map { it.text })
+        fx.controller.select(Dto.conversation.value)
+        fx.run()
+        assertEquals(RelayPhase.ATTACHING, fx.ui.phase)
+        assertEquals(listOf(TurnStatus.QUEUED), fx.ui.turns.map { it.status })
+    }
+
     @Test fun eventsDeliverTheAnswerWithoutDuplicatesAndMoveOnlyTheCommittedCursor() {
         val fx = ControllerFixture()
         fx.enable()

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -530,6 +531,68 @@ class RelayChannelRoutingTest {
             // Never refused for the rate; each one ended with its own typed outcome, in the order sent.
             assertTrue(results.none { it is RelayCallResult.Refused })
             assertEquals(order.toList(), order.sortedBy { order.indexOf(it) })
+        }
+    }
+
+    /**
+     * The open conversation's fence ends every call of the old conversation scope, written or waiting, but a profile
+     * metadata call (here a canonical delete) stays in flight and gets its answer. The full fence still ends it.
+     */
+    @Test(timeout = 20000)
+    fun conversationFenceKeepsProfileMetadataInFlightAndRefusesTheRest() {
+        RelayConnectionHarness(RelaySocketFixture()).use { h ->
+            h.connection.connect()
+            val peer = awaitPeer(h.fixture)
+            val asked = peer.nextRequest()
+            val result = info.response["result"]!!.jsonObject
+            val methods = JsonArray(result["methods"]!!.jsonArray + JsonPrimitive("relay.conversation.delete"))
+            peer.deliver(
+                JsonObject(
+                    info.readdressed(asked["id"]!!.jsonPrimitive.content) +
+                        ("result" to JsonObject(result + ("methods" to methods)))
+                )
+            )
+            h.awaitState<RelayChannelState.Ready>()
+            val conversation = ConversationId.of("11111111-1111-4111-8111-111111111111")!!
+            val deletes = CopyOnWriteArrayList<RelayCallResult<Deleted>>()
+            val receipts = CopyOnWriteArrayList<RelayCallResult<Receipt>>()
+            fun delete(n: Int, done: CountDownLatch) = h.transport.callGuarded(
+                h.transport.correlation(),
+                RelayCalls.delete(conversation, RequestId.of("01939c8e-7a00-7000-8000-00000000000$n")!!, 3),
+                10000,
+                { true }
+            ) {
+                deletes.add(it)
+                done.countDown()
+            }
+            val deleted = CountDownLatch(1)
+            delete(1, deleted)
+            val deleteFrame = peer.nextRequest()
+            val receipted = CountDownLatch(1)
+            h.transport.call(
+                h.transport.correlation(),
+                RelayCalls.receipt(conversation, RequestId.of("01939c8e-7a00-7000-8000-000000000009")!!),
+                10000
+            ) {
+                receipts.add(it)
+                receipted.countDown()
+            }
+            peer.nextRequest()
+            h.transport.invalidateConversationScope()
+            assertTrue(receipted.await(5, TimeUnit.SECONDS))
+            assertEquals(RelayRefusal.SCOPE_REPLACED, (receipts.single() as RelayCallResult.Refused).reason)
+            h.connection.text("").get(5, TimeUnit.SECONDS)
+            assertTrue(deletes.isEmpty())
+            peer.reply(deleteFrame["id"]!!.jsonPrimitive.content, Deleted.toWire())
+            assertTrue(deleted.await(5, TimeUnit.SECONDS))
+            assertTrue(deletes.single() is RelayCallResult.Outcome)
+            // A hide, a replacement or a changed profile still ends a delete in flight.
+            val ended = CountDownLatch(1)
+            delete(2, ended)
+            peer.nextRequest()
+            h.transport.invalidatePending()
+            assertTrue(ended.await(5, TimeUnit.SECONDS))
+            assertEquals(RelayRefusal.SCOPE_REPLACED, (deletes.last() as RelayCallResult.Refused).reason)
         }
     }
 

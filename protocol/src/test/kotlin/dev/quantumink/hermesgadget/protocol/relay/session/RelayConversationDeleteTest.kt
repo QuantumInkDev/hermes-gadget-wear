@@ -20,6 +20,9 @@ class RelayConversationDeleteTest {
         Dto.ALL_METHODS + "relay.conversation.update" + "relay.conversation.delete"
     private val delete = "relay.conversation.delete"
 
+    /** A second profile on this phone (another endpoint). */
+    private val other = EnrollmentIdentity("wss://other.example.invalid/gadget", "phone:hg-8899aabbccddeeff")
+
     private fun ready(
         store: MemoryStore = MemoryStore(),
         retained: RetainedHistory? = null
@@ -491,6 +494,137 @@ class RelayConversationDeleteTest {
         f.disconnect()
         assertFalse(f.ui.deleteWorkPending)
         assertEquals("RelayUiState(CONNECTING, content=redacted)", f.ui.toString())
+    }
+
+    /**
+     * A delete names no binding: opening or leaving a conversation while it is on the wire never fences it (production
+     * refuses every call of the old conversation scope, written or not). The conversation's own calls still are.
+     */
+    @Test fun openingAConversationDoesNotFenceAnInFlightDelete() {
+        val f = ready()
+        f.listAnd(row(1), row(2), Dto.summary())
+        f.controller.deleteConversations(listOf(id(1).value))
+        f.run()
+        assertEquals(id(1).value, target(f.transport.open(delete).single()))
+        f.controller.select(Dto.conversation.value)
+        f.run()
+        assertEquals(RelayPhase.ATTACHING, f.ui.phase)
+        f.attachTo(Dto.binding(1))
+        assertEquals(RelayPhase.SELECTED, f.ui.phase)
+        f.controller.leave()
+        f.run()
+        assertEquals(RelayPhase.READY, f.ui.phase)
+        assertTrue(f.transport.fences >= 2)
+        assertFalse(delete in f.transport.refusedInFlight + f.transport.fenced)
+        assertEquals(1, f.transport.open(delete).size)
+        accept(f)
+        assertTrue(f.ui.metadataIntents.isEmpty())
+        assertTrue(f.store.reread().section.intents.isEmpty())
+        assertFalse(id(1).value in ids(f))
+        // The same while a conversation is still loading: leaving refuses its attach, never the delete.
+        f.listAnd(row(2), Dto.summary())
+        f.controller.deleteConversations(listOf(id(2).value))
+        f.run()
+        f.controller.select(Dto.conversation.value)
+        f.run()
+        assertEquals(1, f.transport.open("relay.conversation.attach").size)
+        f.controller.leave()
+        f.run()
+        assertTrue("relay.conversation.attach" in f.transport.refusedInFlight)
+        assertFalse(delete in f.transport.refusedInFlight + f.transport.fenced)
+        assertEquals(id(2).value, target(accept(f)))
+        assertTrue(f.ui.metadataIntents.isEmpty())
+        assertEquals(listOf(Dto.conversation.value), ids(f))
+    }
+
+    /** Stop tracking a failed row withdraws only that intent: a delete of another row stays on the wire. */
+    @Test fun stopTrackingOneRowKeepsOtherDeleteInFlight() {
+        val f = ready()
+        f.listAnd(row(1), row(2))
+        f.controller.deleteConversations(listOf(id(1).value))
+        f.run()
+        f.answerError(delete, "busy")
+        f.listAnd(row(1), row(2)) // the batch's closing list read
+        val busy = f.ui.metadataIntents.single()
+        assertEquals(MetadataStatus.BUSY, busy.status)
+        f.controller.deleteConversations(listOf(id(2).value))
+        f.run()
+        assertEquals(id(2).value, target(f.transport.open(delete).single()))
+        f.controller.abandonMetadata(busy.requestId.value)
+        f.run()
+        assertTrue(f.transport.refusedInFlight.isEmpty())
+        accept(f)
+        assertTrue(f.ui.metadataIntents.isEmpty())
+        assertTrue(f.store.reread().section.intents.isEmpty())
+        assertEquals(listOf(id(1).value), ids(f))
+        assertEquals(2, f.frames(delete).size)
+    }
+
+    /** Stop tracking the edit in flight withdraws that one call: the fence refuses it and its answer is never used. */
+    @Test fun stopTrackingTheEditInFlightWithdrawsOnlyThatCall() {
+        val f = ready()
+        f.listAnd(row(1))
+        f.controller.editMetadata(id(1).value, "Renamed", null)
+        f.run()
+        val rename = f.transport.next("relay.conversation.update")
+        assertFalse(f.ui.canEditMetadata)
+        f.controller.abandonMetadata(f.ui.metadataIntents.single().requestId.value)
+        f.run()
+        assertEquals(listOf("relay.conversation.update"), f.transport.refusedInFlight)
+        assertTrue(rename.answered)
+        assertTrue(f.ui.metadataIntents.isEmpty())
+        assertTrue(f.ui.canEditMetadata)
+        assertTrue(f.store.reread().section.intents.isEmpty())
+    }
+
+    /** Each profile keeps its own "weren't deleted" count: another profile never shows or clears it. */
+    @Test fun deletesNotSentSurvivesProfileSwitchAndShowsOnReturn() {
+        val f = ready()
+        f.listAnd(row(1), row(2), row(3))
+        f.controller.deleteConversations((1..3).map { id(it).value })
+        f.run()
+        f.controller.hide()
+        f.run()
+        assertEquals(2, f.ui.deletesNotSent)
+        f.controller.prepare(other)
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+        f.controller.acknowledgeDeletesNotSent()
+        f.run()
+        f.controller.prepare(f.identity)
+        f.run()
+        assertEquals(2, f.ui.deletesNotSent)
+        f.connect(Dto.info(methods = methods))
+        f.listAnd(row(1), row(2), row(3))
+        assertEquals(2, f.ui.deletesNotSent)
+        f.controller.acknowledgeDeletesNotSent()
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+        f.controller.prepare(other)
+        f.run()
+        f.controller.prepare(f.identity)
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+    }
+
+    /** A committed batch the phone could not hand over, or one with no saved-conversation scope, is told, not dropped. */
+    @Test fun deletesThatNeverReachedTheQueueAreCountedForTheirProfile() {
+        val f = ready()
+        f.listAnd(row(1))
+        f.controller.noteDeletesNotSent(other.endpointUrl, 2)
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+        f.controller.noteDeletesNotSent(f.identity.endpointUrl, 1)
+        f.run()
+        assertEquals(1, f.ui.deletesNotSent)
+        f.controller.prepare(other)
+        f.run()
+        assertEquals(2, f.ui.deletesNotSent)
+        // This profile has no saved conversations: nothing can be queued, and the user is told.
+        f.controller.deleteConversations(listOf(id(1).value, id(1).value, id(2).value))
+        f.run()
+        assertEquals(4, f.ui.deletesNotSent)
+        assertTrue(f.frames(delete).isEmpty())
     }
 
     @Test fun selectedThatCannotBeReleasedCountsAsNotSent() {
