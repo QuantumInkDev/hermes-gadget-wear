@@ -13,7 +13,8 @@ internal fun deletedText(titles: List<String?>): String =
 
 /**
  * Memory-only holder for the delete Undo window. Deletes are permanent on the server, so ids are
- * hidden here first and only sent when the window ends. Nothing is persisted.
+ * hidden here first and only sent when the window ends. Committed ids leave [hidden] so the
+ * controller's list filter owns them and a failed delete can show its error. Nothing is persisted.
  */
 internal class PendingDeletes(private val clock: () -> Long) {
     data class Batch(val ids: List<String>, val titles: List<String?>, val deadlineMs: Long)
@@ -22,7 +23,6 @@ internal class PendingDeletes(private val clock: () -> Long) {
 
     private val lock = Any()
     private var active: Active? = null
-    private var committed: Set<String> = emptySet()
 
     private val _batch = MutableStateFlow<Batch?>(null)
     val batch: StateFlow<Batch?> = _batch
@@ -64,12 +64,11 @@ internal class PendingDeletes(private val clock: () -> Long) {
         val current = active ?: return null
         active = null
         _batch.value = null
-        if (commit) committed = committed + current.batch.ids
         publishHidden()
         return if (commit) current else null
     }
 
     private fun publishHidden() {
-        _hidden.value = committed + (active?.batch?.ids ?: emptyList())
+        _hidden.value = active?.batch?.ids?.toSet() ?: emptySet()
     }
 }

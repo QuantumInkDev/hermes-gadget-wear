@@ -52,7 +52,7 @@ class PendingDeletesTest {
         pending.tick()
         assertEquals(listOf(listOf("a", "b")), sent)
         assertNull(pending.batch.value)
-        assertEquals(setOf("a", "b"), pending.hidden.value)
+        assertTrue(pending.hidden.value.none { it == "a" || it == "b" })
     }
 
     @Test
@@ -72,7 +72,7 @@ class PendingDeletesTest {
         pending.start(listOf("b"), listOf("Two"), 5_000L) { sent += it }
         assertEquals(listOf(listOf("a")), sent)
         assertEquals(listOf("b"), pending.batch.value!!.ids)
-        assertEquals(setOf("a", "b"), pending.hidden.value)
+        assertEquals(setOf("b"), pending.hidden.value)
     }
 
     @Test
@@ -84,6 +84,20 @@ class PendingDeletesTest {
         pending.commitNow()
         assertEquals(listOf(listOf("a")), sentA)
         assertEquals(listOf(listOf("b")), sentB)
+    }
+
+    @Test
+    fun committedIdsLeaveHiddenSoFailuresCanShow() {
+        val hiddenAtSend = mutableListOf<Set<String>>()
+        pending.start(listOf("a"), listOf("One"), 5_000L) { hiddenAtSend += pending.hidden.value }
+        pending.commitNow()
+        assertTrue(pending.hidden.value.isEmpty())
+        assertEquals(listOf(emptySet<String>()), hiddenAtSend)
+        pending.start(listOf("b"), listOf("Two"), 5_000L) {}
+        now = 6_000L
+        pending.tick()
+        assertTrue(pending.hidden.value.isEmpty())
+        assertNull(pending.batch.value)
     }
 
     @Test
