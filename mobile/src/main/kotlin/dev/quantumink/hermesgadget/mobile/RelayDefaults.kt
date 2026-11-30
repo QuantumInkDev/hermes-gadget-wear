@@ -46,3 +46,22 @@ internal class RelayDefaults(private val store: RelayDefaultsStore) {
         store.defaulted = store.defaulted + profileKey
     }
 }
+
+internal enum class RelayDefaultAction { NONE, ENABLE, MARK }
+
+/**
+ * The per-open decision. A new profile asks for saved conversations on each open until it is settled: Relay is on, the
+ * 16-enrollment cap refused it, or the user chose either way. Settled profiles are marked and never asked again.
+ */
+internal fun relayDefaultAction(
+    shouldDefault: Boolean,
+    tls: Boolean,
+    enabledNow: Boolean,
+    capRefused: Boolean,
+    userChose: Boolean
+): RelayDefaultAction = when {
+    !shouldDefault -> RelayDefaultAction.NONE
+    enabledNow || capRefused || userChose -> RelayDefaultAction.MARK
+    !tls -> RelayDefaultAction.NONE
+    else -> RelayDefaultAction.ENABLE
+}

@@ -51,4 +51,30 @@ class RelayDefaultsTest {
         defaults.seedIfNeeded(listOf("a"))
         assertTrue(store.seeded)
     }
+
+    private fun action(
+        shouldDefault: Boolean = true,
+        tls: Boolean = true,
+        enabledNow: Boolean = false,
+        capRefused: Boolean = false,
+        userChose: Boolean = false
+    ) = relayDefaultAction(shouldDefault, tls, enabledNow, capRefused, userChose)
+
+    @Test fun enableOnFirstOpenOfNewTlsProfile() =
+        assertEquals(RelayDefaultAction.ENABLE, action())
+
+    @Test fun noEnableOnNonTls() = assertEquals(RelayDefaultAction.NONE, action(tls = false))
+
+    @Test fun markOnceEnabled() = assertEquals(RelayDefaultAction.MARK, action(enabledNow = true))
+
+    @Test fun markWhenCapRefuses() = assertEquals(RelayDefaultAction.MARK, action(capRefused = true))
+
+    @Test fun markWhenUserChose() = assertEquals(RelayDefaultAction.MARK, action(userChose = true))
+
+    @Test fun noActionForKnownProfile() {
+        assertEquals(
+            RelayDefaultAction.NONE,
+            action(shouldDefault = false, enabledNow = true, capRefused = true, userChose = true)
+        )
+    }
 }

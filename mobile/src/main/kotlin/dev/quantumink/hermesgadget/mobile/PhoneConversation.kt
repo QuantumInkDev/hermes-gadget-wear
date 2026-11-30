@@ -46,6 +46,7 @@ import dev.quantumink.hermesgadget.protocol.relay.session.EnrollmentIdentity
 import dev.quantumink.hermesgadget.protocol.relay.session.InboxInput
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayController
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayPhase
+import dev.quantumink.hermesgadget.protocol.relay.session.RelayReason
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayUiState
 import dev.quantumink.hermesgadget.protocol.relay.session.VoiceNotice
 import dev.quantumink.hermesgadget.protocol.relay.session.VoiceSpeaker
@@ -255,6 +256,7 @@ class PhoneConversation @JvmOverloads constructor(
                 }
             }
             mutable.update { if (it.visible) it.copy(relay = ui) else it }
+            noteRelayDefault(ui)
             // The session lock is held here: the microphone owner reacts on the main thread, never under it.
             main.post {
                 relayDrainChanged(ui)
@@ -354,10 +356,33 @@ class PhoneConversation @JvmOverloads constructor(
      * controller reports the usual reason and the switch stays off.
      */
     private fun applyRelayDefault(profile: EndpointProfile, page: CatalogPage?) {
+        // The live-restart in requestRelay re-enters open(): that open must not issue a second enable.
+        if (reopeningForRelay) return
         val key = page?.key ?: return
-        if (!profile.endpoint.isTls || !relayDefaults.shouldDefaultOn(key)) return
-        relayDefaults.markDefaulted(key)
-        relayEnable(true)
+        val action = relayDefaultAction(
+            shouldDefault = relayDefaults.shouldDefaultOn(key),
+            tls = profile.endpoint.isTls,
+            enabledNow = false,
+            capRefused = false,
+            userChose = false
+        )
+        // Not marked here: a profile that never connects keeps asking on later opens (noteRelayDefault marks it).
+        if (action == RelayDefaultAction.ENABLE) requestRelay(true)
+    }
+
+    /** Marks the current profile's default as settled once Relay is on for it or the cap refused it. Session lock held. */
+    private fun noteRelayDefault(ui: RelayUiState) {
+        val current = mutable.value
+        val key = current.page?.key ?: return
+        if (!current.visible || ui.foregroundSession != relayForeground) return
+        val action = relayDefaultAction(
+            shouldDefault = relayDefaults.shouldDefaultOn(key),
+            tls = current.profile?.endpoint?.isTls == true,
+            enabledNow = ui.enabled,
+            capRefused = ui.reason == RelayReason.TOO_MANY_ENROLLMENTS,
+            userChose = false
+        )
+        if (action == RelayDefaultAction.MARK) relayDefaults.markDefaulted(key)
     }
 
     /**
@@ -1494,6 +1519,23 @@ class PhoneConversation @JvmOverloads constructor(
 
     /** Turns Relay on or off for this profile. The capability is negotiated per socket, so a live connection restarts. */
     @Synchronized fun relayEnable(on: Boolean) {
+        // An explicit choice, on or off, settles this profile's default for good.
+        mutable.value.page?.key?.let { key ->
+            val action = relayDefaultAction(
+                shouldDefault = relayDefaults.shouldDefaultOn(key),
+                tls = mutable.value.profile?.endpoint?.isTls == true,
+                enabledNow = false,
+                capRefused = false,
+                userChose = true
+            )
+            if (action == RelayDefaultAction.MARK) relayDefaults.markDefaulted(key)
+        }
+        requestRelay(on)
+    }
+
+    private var reopeningForRelay = false
+
+    private fun requestRelay(on: Boolean) {
         val current = mutable.value
         val profile = current.profile ?: return
         if (on && !profile.endpoint.isTls) {
@@ -1520,7 +1562,12 @@ class PhoneConversation @JvmOverloads constructor(
                     if (active(version) && relayForeground == foreground &&
                         mutable.value.profile == profile
                     ) {
-                        open(profile, current.page)
+                        reopeningForRelay = true
+                        try {
+                            open(profile, current.page)
+                        } finally {
+                            reopeningForRelay = false
+                        }
                         connect()
                     }
                 }
