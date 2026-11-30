@@ -88,6 +88,23 @@ class ChatChromeTest {
     }
 
     @Test
+    fun refreshOwedIsOneBannerBelowUnsavedThatRetriesTheRefresh() {
+        val selected = ConversationItem("c1", "Dentist reschedule", 0L, true)
+        val owed = RelayUiState(phase = RelayPhase.SELECTED, selected = selected, refreshOwed = true)
+        val banner = chatBanner(state(relay = owed))!!
+        assertEquals(BannerKind.REFRESH, banner.kind)
+        assertEquals(BannerAction.REFRESH, banner.action)
+        assertEquals("This conversation view still needs a refresh.", banner.text)
+        assertEquals(BannerKind.UNSAVED, chatBanner(state(relay = owed.copy(unsaved = true)))!!.kind)
+        // A refresh already in flight, or no open conversation, owes nothing to retry.
+        assertNull(chatBanner(state(relay = owed.copy(busy = true))))
+        assertNull(chatBanner(state(relay = owed.copy(selected = null))))
+        // It outranks the plain notices it would otherwise sit beside.
+        val s = state(relay = owed).let { it.copy(connection = it.connection.copy(error = "Link dropped")) }
+        assertEquals(BannerKind.REFRESH, chatBanner(s)!!.kind)
+    }
+
+    @Test
     fun noticeFallsBackToConnectionError() {
         val s = state().let { it.copy(error = "", connection = it.connection.copy(error = "Link dropped")) }
         val banner = chatBanner(s)!!

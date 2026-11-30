@@ -78,6 +78,59 @@ class QuickChatHistoryTest {
         assertEquals(2, QuickChatHistory.archive(QuickChatHistory.archive(emptyList(), first), retried).size)
     }
 
+    @Test fun carriedOverReplyIsNotArchivedTwice() {
+        val first = turn(1)
+        val history = QuickChatHistory.archive(emptyList(), first)
+        // Same reply revision (and so the same reply object), new words: the reply belongs to the earlier exchange.
+        val unanswered = first.copy(transcript = "question 2")
+        val kept = QuickChatHistory.archive(history, unanswered)
+        assertEquals(2, kept.size)
+        assertEquals("question 2", kept.last().transcript)
+        assertEquals("", kept.last().reply)
+        assertNull(kept.last().card)
+        assertNull(kept.last().picture)
+    }
+
+    @Test fun identicalTextNewRevisionKeepsBothReplies() {
+        // Two separately received "OK"s: equal text, different objects and revisions (a fresh state is a new revision).
+        val first = ConversationState(transcript = "Ready?", reply = String(charArrayOf('O', 'K')))
+        val second = ConversationState(transcript = "Still there?", reply = String(charArrayOf('O', 'K')))
+        val history = QuickChatHistory.archive(QuickChatHistory.archive(emptyList(), first), second)
+        assertEquals(listOf("OK", "OK"), history.map { it.reply })
+    }
+
+    @Test fun failedTurnKeepsYourMessageWithoutTheEarlierReply() {
+        val script = StockScript()
+        var history = QuickChatHistory.archive(emptyList(), script.state)
+        script.send("Ready?")
+        history = QuickChatHistory.archive(history, script.answer("Ready?", "OK"))
+        script.send("Still there?")
+        // The turn fails: the old "OK" stays on screen with a new revision, so only object identity shows it is old.
+        val failed = script.fail("Still there?")
+        assertEquals("OK", failed.reply)
+        history = QuickChatHistory.archive(history, failed)
+        assertEquals(listOf("Ready?", "Still there?"), history.map { it.transcript })
+        assertEquals(listOf("OK", ""), history.map { it.reply })
+    }
+
+    @Test fun genuineRepeatedReplyFromTheServerIsKept() {
+        val script = StockScript()
+        script.send("Ready?")
+        var history = QuickChatHistory.archive(emptyList(), script.answer("Ready?", "OK"))
+        script.send("Still there?")
+        history = QuickChatHistory.archive(history, script.answer("Still there?", "OK"))
+        assertEquals(listOf("OK", "OK"), history.map { it.reply })
+    }
+
+    @Test fun cancelledTurnWithNoWordsArchivesNothing() {
+        val script = StockScript()
+        script.send("Ready?")
+        val history = QuickChatHistory.archive(emptyList(), script.answer("Ready?", "OK"))
+        script.send("Never mind")
+        // No echo, no reply: only the carried-over "OK" is left, and it is already archived.
+        assertEquals(history, QuickChatHistory.archive(history, script.fail()))
+    }
+
     /**
      * PhoneConversation is an AndroidViewModel with no JVM harness, so hide(), cancel(true) and open() cannot run here.
      * They each reset the field to its default; this pins that default and that the state still redacts the turns.

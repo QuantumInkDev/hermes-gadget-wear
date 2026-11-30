@@ -56,6 +56,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.quantumink.hermesgadget.mobile.R
 import dev.quantumink.hermesgadget.protocol.Card
+import dev.quantumink.hermesgadget.protocol.ConversationMode
 import dev.quantumink.hermesgadget.protocol.ConversationState
 import dev.quantumink.hermesgadget.protocol.Picture
 import dev.quantumink.hermesgadget.protocol.Prompt
@@ -83,8 +84,8 @@ internal sealed interface ThreadRow {
     ) : ThreadRow
 
     /**
-     * A Quick chat reply, archived or [live]. Only what the turn before did not already show is drawn: [showText] for
-     * the reply, and the [card] and [picture] when they are new.
+     * A Quick chat reply, archived or [live]. Only what the turn did not carry over is drawn: [showText] for the reply,
+     * and the [card] and [picture] when they are new.
      */
     data class QuickReply(
         override val key: String,
@@ -94,6 +95,9 @@ internal sealed interface ThreadRow {
         val picture: Picture?,
         val live: Boolean
     ) : ThreadRow
+
+    /** Where the live reply will be while the turn works on it. */
+    data class Working(override val key: String) : ThreadRow
 
     /** A reply line of a saved conversation. */
     data class SavedReply(override val key: String, val line: TranscriptLine) : ThreadRow
@@ -114,27 +118,25 @@ internal sealed interface ThreadRow {
  * Quick chat: this visit's archived turns, then the live exchange. The live exchange is skipped when it is the archived
  * last turn itself (a rejected send leaves it unchanged; `QuickChatHistory.sameExchange`).
  *
- * A new turn keeps the previous reply, card and picture in the stock state until its own arrive, so a reply, card or
- * picture equal to the turn before's is not drawn twice. (Cost: two identical replies in a row show once.)
- * Keys follow the archive index, so the live exchange keeps its key when it is archived.
+ * What a turn only carried over from the turn before (the same reply, card or picture object; see
+ * `QuickChatHistory.fresh`) is not drawn twice. While the live turn works on its answer, a working bubble stands where
+ * the reply will be. Keys follow the archive index, so the live exchange keeps its key when it is archived.
  */
 internal fun quickChatRows(visitTurns: List<ConversationState>, live: ConversationState): List<ThreadRow> {
     val rows = ArrayList<ThreadRow>()
-    var previous: ConversationState? = null
-    fun add(turn: ConversationState, index: Int, isLive: Boolean) {
-        if (turn.transcript.isNotBlank()) rows.add(ThreadRow.Mine("q$index-you", turn.transcript))
-        val showText = turn.reply.isNotBlank() && turn.reply != previous?.reply
-        val card = turn.card?.takeIf { it !== previous?.card }
-        val picture = turn.picture?.takeIf { it !== previous?.picture }
-        if (showText || card != null || picture != null) {
-            rows.add(ThreadRow.QuickReply("q$index-bot", turn, showText, card, picture, isLive))
+    fun add(index: Int, isLive: Boolean) {
+        val turn = if (isLive) live else visitTurns[index]
+        val shown = QuickChatHistory.fresh(visitTurns.subList(0, index), turn)
+        if (shown.transcript.isNotBlank()) rows.add(ThreadRow.Mine("q$index-you", shown.transcript))
+        val showText = shown.reply.isNotBlank()
+        if (showText || shown.card != null || shown.picture != null) {
+            rows.add(ThreadRow.QuickReply("q$index-bot", turn, showText, shown.card, shown.picture, isLive))
+        } else if (isLive && turn.busy && turn.mode != ConversationMode.LISTENING && turn.prompt == null) {
+            rows.add(ThreadRow.Working("q$index-bot"))
         }
-        previous = turn
     }
-    visitTurns.forEachIndexed { index, turn -> add(turn, index, false) }
-    if (visitTurns.isEmpty() || !QuickChatHistory.sameExchange(visitTurns.last(), live)) {
-        add(live, visitTurns.size, true)
-    }
+    visitTurns.indices.forEach { add(it, false) }
+    if (visitTurns.isEmpty() || !QuickChatHistory.sameExchange(visitTurns.last(), live)) add(visitTurns.size, true)
     return rows
 }
 
@@ -172,6 +174,7 @@ internal fun uniqueKeys(rows: List<ThreadRow>): List<ThreadRow> {
             when (row) {
                 is ThreadRow.Mine -> row.copy(key = key)
                 is ThreadRow.QuickReply -> row.copy(key = key)
+                is ThreadRow.Working -> row.copy(key = key)
                 is ThreadRow.SavedReply -> row.copy(key = key)
                 is ThreadRow.CopyReply -> row.copy(key = key)
                 // One of each at most: the screen adds them once.
@@ -188,6 +191,7 @@ internal fun threadSignature(rows: List<ThreadRow>): String {
         is ThreadRow.Mine -> last.status?.text.orEmpty() + if (last.answered) " answered" else ""
         is ThreadRow.QuickReply ->
             "${if (last.showText) last.state.reply.length else 0} ${last.card != null} ${last.picture != null}"
+        is ThreadRow.Working -> "working"
         is ThreadRow.SavedReply -> last.line.text.length.toString()
         is ThreadRow.CopyReply -> last.text.length.toString()
         is ThreadRow.Approval -> last.prompt.id

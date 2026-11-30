@@ -32,6 +32,7 @@ internal fun BannerAction.label(): String = when (this) {
     BannerAction.CONNECT -> "Connect"
     BannerAction.CHECK_AGAIN -> "Check again"
     BannerAction.SAVE_AGAIN -> "Save again"
+    BannerAction.REFRESH -> "Retry refresh"
     BannerAction.SHOW -> "Show"
 }
 

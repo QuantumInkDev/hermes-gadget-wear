@@ -21,11 +21,12 @@ internal enum class BannerKind {
     PAIRING,
     STORAGE,
     UNSAVED,
+    REFRESH,
     DELETE_FAILED,
     NOTICE
 }
 
-internal enum class BannerAction { REVIEW, ALLOW_AGAIN, CONNECT, CHECK_AGAIN, SAVE_AGAIN, SHOW }
+internal enum class BannerAction { REVIEW, ALLOW_AGAIN, CONNECT, CHECK_AGAIN, SAVE_AGAIN, REFRESH, SHOW }
 
 internal data class ChatBanner(val kind: BannerKind, val text: String, val action: BannerAction?) {
     override fun toString(): String = "ChatBanner($kind, redacted)"
@@ -63,6 +64,12 @@ internal fun chatBanner(state: PhoneConversationState, failedDeletes: Int = 0): 
             BannerKind.UNSAVED,
             "Changes aren't saved yet. Sending is paused.",
             BannerAction.SAVE_AGAIN
+        )
+        relay.refreshOwed && !relay.busy && relay.selected != null &&
+            (relay.phase == RelayPhase.SELECTED || relay.phase == RelayPhase.ATTACHING) -> ChatBanner(
+            BannerKind.REFRESH,
+            "This conversation view still needs a refresh.",
+            BannerAction.REFRESH
         )
         failedDeletes >= 2 ->
             ChatBanner(BannerKind.DELETE_FAILED, "$failedDeletes conversations weren't deleted", BannerAction.SHOW)

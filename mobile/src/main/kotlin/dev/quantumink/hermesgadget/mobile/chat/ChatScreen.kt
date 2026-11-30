@@ -112,6 +112,11 @@ internal fun ChatScreen(
             BannerAction.ALLOW_AGAIN -> relayActions.reauthorize()
             BannerAction.CONNECT -> actions.connect()
             BannerAction.CHECK_AGAIN, BannerAction.SAVE_AGAIN -> relayActions.retryStorage()
+            BannerAction.REFRESH -> {
+                // Retry refresh: the same deliberate select of the open conversation as before.
+                state.relay.selected?.id?.let(relayActions.select)
+                Unit
+            }
             // Task 9 opens the failed deletes from here.
             BannerAction.SHOW -> Unit
         }

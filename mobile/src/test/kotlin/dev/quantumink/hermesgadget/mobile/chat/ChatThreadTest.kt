@@ -2,6 +2,7 @@ package dev.quantumink.hermesgadget.mobile.chat
 
 import dev.quantumink.hermesgadget.client.PlaybackStop
 import dev.quantumink.hermesgadget.protocol.Card
+import dev.quantumink.hermesgadget.protocol.ConversationMode
 import dev.quantumink.hermesgadget.protocol.ConversationState
 import dev.quantumink.hermesgadget.protocol.Prompt
 import dev.quantumink.hermesgadget.protocol.relay.HistoryRole
@@ -26,6 +27,7 @@ class ChatThreadTest {
             is ThreadRow.QuickReply -> "bot:" + if (it.showText) it.state.reply else ""
             is ThreadRow.SavedReply -> "bot:" + it.line.text
             is ThreadRow.CopyReply -> "bot:" + it.text
+            is ThreadRow.Working -> "working"
             is ThreadRow.Approval -> "approval"
             is ThreadRow.Pairing -> "pairing"
         }
@@ -48,24 +50,51 @@ class ChatThreadTest {
         assertEquals(listOf("you:question 1", "bot:answer 1"), kinds(quickChatRows(archived, live)))
     }
 
-    @Test fun previousReplyKeptByANewTurnIsNotRepeated() {
-        val before = exchange(1)
-        val archived = QuickChatHistory.archive(emptyList(), before)
-        // A typed send clears the transcript and starts a new revision, but the old reply stays until the new one.
-        val thinking = before.copy(transcript = "", replyRevision = ConversationState().replyRevision, replyChanging = true)
-        assertEquals(listOf("you:question 1", "bot:answer 1"), kinds(quickChatRows(archived, thinking)))
-        val answered = thinking.copy(transcript = "question 2", reply = "answer 2", replyChanging = false)
+    @Test fun carriedOverReplyIsNotRepeatedAndWorkingStandsInItsPlace() {
+        val script = StockScript()
+        script.send("Ready?")
+        val visit = QuickChatHistory.archive(emptyList(), script.answer("Ready?", "OK"))
+        // A typed send: the old "OK" stays in the state with a new revision until the answer arrives.
+        val thinking = script.send("Still there?")
+        assertEquals("OK", thinking.reply)
+        assertEquals(listOf("you:Ready?", "bot:OK", "working"), kinds(quickChatRows(visit, thinking)))
+        val answered = script.answer("Still there?", "Yes")
         assertEquals(
-            listOf("you:question 1", "bot:answer 1", "you:question 2", "bot:answer 2"),
-            kinds(quickChatRows(archived, answered))
+            listOf("you:Ready?", "bot:OK", "you:Still there?", "bot:Yes"),
+            kinds(quickChatRows(visit, answered))
         )
     }
 
-    @Test fun archivedTurnRepeatingThePreviousReplyShowsOnlyItsQuestion() {
+    @Test fun genuineRepeatedReplyIsShownTwice() {
+        val script = StockScript()
+        script.send("Ready?")
+        val visit = QuickChatHistory.archive(emptyList(), script.answer("Ready?", "OK"))
+        script.send("Still there?")
+        val repeated = script.answer("Still there?", "OK")
+        assertEquals(
+            listOf("you:Ready?", "bot:OK", "you:Still there?", "bot:OK"),
+            kinds(quickChatRows(visit, repeated))
+        )
+    }
+
+    @Test fun failedTurnShowsYourMessageWithoutTheOldReply() {
+        val script = StockScript()
+        script.send("Ready?")
+        var visit = QuickChatHistory.archive(emptyList(), script.answer("Ready?", "OK"))
+        script.send("Still there?")
+        val failed = script.fail("Still there?")
+        assertEquals(listOf("you:Ready?", "bot:OK", "you:Still there?"), kinds(quickChatRows(visit, failed)))
+        // The next send archives it without the old reply, and the next turn still does not repeat it.
+        visit = QuickChatHistory.archive(visit, failed)
+        val next = script.send("Hello?")
+        assertEquals(listOf("you:Ready?", "bot:OK", "you:Still there?", "working"), kinds(quickChatRows(visit, next)))
+    }
+
+    @Test fun sameRevisionReplyIsCarriedOverEvenWithNewWords() {
         val first = exchange(1)
-        val failedTurn = first.copy(transcript = "question 2", replyRevision = ConversationState().replyRevision)
-        val rows = quickChatRows(listOf(first, failedTurn), ConversationState())
-        assertEquals(listOf("you:question 1", "bot:answer 1", "you:question 2"), kinds(rows))
+        val visit = QuickChatHistory.archive(emptyList(), first)
+        val echoed = first.copy(transcript = "question 2")
+        assertEquals(listOf("you:question 1", "bot:answer 1", "you:question 2"), kinds(quickChatRows(visit, echoed)))
     }
 
     @Test fun cardIsShownOnceUntilANewOneArrives() {
@@ -77,6 +106,13 @@ class ChatThreadTest {
         assertNull(rows[1].card)
         val fresh = Card("Draft", "Body", null)
         assertEquals(fresh, quickChatRows(listOf(first), next.copy(card = fresh)).filterIsInstance<ThreadRow.QuickReply>()[1].card)
+    }
+
+    @Test fun firstTurnWorkingShowsTheWorkingBubbleButListeningDoesNot() {
+        val script = StockScript()
+        assertEquals(listOf("working"), kinds(quickChatRows(emptyList(), script.send("Ready?"))))
+        val listening = ConversationState(mode = ConversationMode.LISTENING, busy = true)
+        assertTrue(quickChatRows(emptyList(), listening).isEmpty())
     }
 
     @Test fun liveExchangeKeepsItsKeyWhenArchived() {

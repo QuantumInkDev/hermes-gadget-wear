@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -81,6 +82,21 @@ internal fun BotBubble(
                 )
                 content()
             }
+        }
+    }
+}
+
+/** Where the bot's reply will appear, while the turn is still working on it. */
+@Composable
+internal fun WorkingBubble(name: String, modifier: Modifier = Modifier) {
+    BotBubble(name, modifier) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(
+                Modifier.size(16.dp),
+                color = MaterialTheme.colorScheme.primary,
+                strokeWidth = 2.dp
+            )
+            Text("Working…", style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

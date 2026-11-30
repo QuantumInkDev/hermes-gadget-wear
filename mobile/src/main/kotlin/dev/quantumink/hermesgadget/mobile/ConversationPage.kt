@@ -64,6 +64,7 @@ import dev.quantumink.hermesgadget.mobile.chat.relayThread
 import dev.quantumink.hermesgadget.mobile.chat.savedRows
 import dev.quantumink.hermesgadget.mobile.chat.taskCountText
 import dev.quantumink.hermesgadget.mobile.chat.uniqueKeys
+import dev.quantumink.hermesgadget.mobile.chat.WorkingBubble
 import dev.quantumink.hermesgadget.protocol.ConnectionStatus
 import dev.quantumink.hermesgadget.protocol.ConversationMode
 import dev.quantumink.hermesgadget.protocol.ConversationState
@@ -211,13 +212,9 @@ private fun ChatBody(
         val controlsHeight = if (keyboard) maxHeight else maxHeight * .65f
         Column(Modifier.fillMaxSize()) {
             if (saved) {
+                // The refresh-owed notice is a banner in the shell's one banner slot (chatBanner).
                 if (relay.phase == RelayPhase.SELECTED || attaching) {
                     taskCountText(relay.tasksWorking, relay.tasksNeedInput)?.let { TaskChip(it) }
-                    if (relay.refreshOwed && !relay.busy) {
-                        InfoBanner("This conversation view still needs a refresh.", "Retry refresh", {
-                            relay.selected?.id?.let(relayActions.select)
-                        })
-                    }
                 }
                 if (attaching && rows.isNotEmpty()) LoadingLine()
             }
@@ -359,6 +356,7 @@ private fun ThreadRowView(
                 }
             }
         }
+        is ThreadRow.Working -> WorkingBubble(speaker)
         is ThreadRow.SavedReply -> BotBubble(speaker) {
             val reply = remember(row.line.id, row.line.text) { ConversationState(reply = row.line.text) }
             StructuredReply(reply, "line:" + row.line.id, true)
