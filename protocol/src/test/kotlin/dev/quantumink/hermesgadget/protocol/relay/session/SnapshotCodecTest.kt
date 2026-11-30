@@ -578,10 +578,10 @@ class SnapshotCodecTest {
         assertEquals(1_237L, StoreBounds.captureMax)
         assertEquals(3_595L, StoreBounds.enrollmentMax)
         assertEquals(2_876L, StoreBounds.historyNamespaceMax)
-        assertEquals(7_145L, StoreBounds.metadataIntentMax)
+        assertEquals(7_146L, StoreBounds.metadataIntentMax)
         assertEquals(2_985L, StoreBounds.historyEvictionMax)
         assertEquals(33L, StoreBounds.emptyDocumentBytes())
-        assertEquals(37_007_818L, StoreBounds.theoreticalMaxPlaintextBytes())
+        assertEquals(37_007_834L, StoreBounds.theoreticalMaxPlaintextBytes())
         assertEquals(8L * 1024 * 1024, StoreBounds.PLAINTEXT_CAP_BYTES.toLong())
         assertEquals(8L * 1024 * 1024 + 38, StoreBounds.MAX_FILE_BYTES.toLong())
     }

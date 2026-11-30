@@ -110,19 +110,19 @@ after authentication. Separate from the identity vault (alias `quantumink.relay.
 `PhoneHistoryCache`. Files: `state.v1`, `state.pending`, `initialized` (the marker proves a vanished record is **not** an empty
 store). One store serves Task3, V5 and Tasks 4/5.
 
-### 4.2 Plaintext (`SnapshotCodec`, document format 4; reads legacy formats 1, 2 and 3)
+### 4.2 Plaintext (`SnapshotCodec`, document format 5; reads legacy formats 1, 2, 3 and 4)
 
 Big-endian scalars, a `u16` count per collection, an `i32` UTF-8 length per string, no recursion and no JSON:
 
-`"RS3\0" · u16 documentFormat=4 · u16 snapshotVersion(1|2)` · controller enrollments · ledger turns · scope decisions ·
+`"RS3\0" · u16 documentFormat=5 · u16 snapshotVersion(1|2)` · controller enrollments · ledger turns · scope decisions ·
 histories · deliveries · (aggregate version2 only) capture section (`i32` captureSectionVersion=1, `u16` count, records) ·
-metadata intents (`u16` count, records) · ordinary history evictions (`u16` count, records) ·
+metadata intents (`u16` count, records, each ending with its two core-result bytes and, in format5, a `u8 delete` flag) · ordinary history evictions (`u16` count, records) ·
 `u8 emergencyDeletionPresent` · optional ONE exact DELETED eviction · one `u8 selectionDeleted` per controller enrollment (same order) · `"END\0"`.
 
 The aggregate always carries current captures explicitly (`RelayRuntime.build`). Aggregate1 has no capture section;
 aggregate2 has capture-section1. Legacy document1 omits metadata/evictions and the emergency flag; document2 includes the
 two feature counts/records but omits only the emergency flag/record. They decode with missing features empty, preserving
-every aggregate section. Legacy document3 includes the emergency flag/record but omits the per-enrollment deletion flags; formats1/2/3 decode those flags as false, never guessed deletion evidence. Older readers fail closed on document4. Cache plaintext schema3, the state container1,
+every aggregate section. Legacy document3 includes the emergency flag/record but omits the per-enrollment deletion flags; formats1/2/3 decode those flags as false, never guessed deletion evidence. Legacy document4 has no per-intent delete flag; formats1..4 decode every intent as an edit (`delete=false`), never a guessed delete. Older readers fail closed on document5. Cache plaintext schema3, the state container1,
 capture-section1 and HistoryArchive1 are separate version domains and are unchanged by this document-format correction.
 
 ### 4.3 Bounds, derived from the actual fields
@@ -149,15 +149,15 @@ disk writes stay honestly unsaved and do not establish power-loss durability.
 Let `S(n)=4+n` and `N(n)=1+S(n)` for required/nullable strings. Field-cap upper bounds (bytes, computed/tested) are:
 scope824; turn fixed1337 (excluding its text length/data); scope decision893; history254673; delivery1950663;
 capture1237; enrollment3595 (including its fixed deletion flag). Namespace=`2*S(384)+S(2048)+S(36)+8`=2876.
-Metadata intent=`namespace+2*S(36)+8+N(4096)+2+8+S(64)+2`=7145.
+Metadata intent=`namespace+2*S(36)+8+N(4096)+2+8+S(64)+2+1`=7146 (the last byte is the format5 delete flag).
 History eviction=`namespace+N(36)+S(64)`=2985 (the reserved slot uses that same bounded encoding).
 
-Empty document4/aggregate2=`header8+trailer4+fiveCounts10+captureVersion4+captureCount2+featureCounts4+emergencyFlag1`
-=**33 bytes**. Legacy document3/aggregate2 empty=33; legacy document2/aggregate2 empty=32; legacy document1/aggregate2 empty=28. Aggregate1 omits the6 capture bytes.
+Empty document5/aggregate2=`header8+trailer4+fiveCounts10+captureVersion4+captureCount2+featureCounts4+emergencyFlag1`
+=**33 bytes**. Legacy document4 and document3/aggregate2 empty=33; legacy document2/aggregate2 empty=32; legacy document1/aggregate2 empty=28. Aggregate1 omits the6 capture bytes.
 
-Full field-cap upper bound=`33+16*3595+128*1337+1048576+128*4+64*893+16*254673+16*1950663+64*1237+16*7145+65*2985`
-=**37,007,818 bytes**. The last65 is64 ordinary records plus ONE reserved exact deletion, not a widened ordinary quota.
-Document3's corresponding bound was37,007,802; document2 was37,004,816. These are structural field-cap upper bounds: actual enum spellings and
+Full field-cap upper bound=`33+16*3595+128*1337+1048576+128*4+64*893+16*254673+16*1950663+64*1237+16*7146+65*2985`
+=**37,007,834 bytes**. The last65 is64 ordinary records plus ONE reserved exact deletion, not a widened ordinary quota.
+Document4's corresponding bound was37,007,818; document3's was37,007,802; document2 was37,004,816. These are structural field-cap upper bounds: actual enum spellings and
 validated namespace values can be shorter, so no legal maximum-size writer or device latency claim follows.
 
 The deliberate plaintext cap remains **8MiB** (`StoreBounds.PLAINTEXT_CAP_BYTES`), below the structural bound.
@@ -378,10 +378,30 @@ transient, expired and denied states stay distinct. Returned sanitized metadata 
 shown exactly, without an optimistic Saved title/bookmark. Stop tracking is explicit;
 it cannot undo a server mutation. No metadata retry submits a turn or replays speech.
 
-SnapshotCodec document format 4 retains bounded metadata intents and history eviction obligations
+Canonical delete (`relay.conversation.delete`, scope `canonical`) is a metadata intent
+with `delete=true` and no title, bookmark or core result. It shares the 16 intent
+slots and the single metadata flight with edits. `deleteConversations` ignores rows
+whose `DeleteBlock` is not NONE (not READY/SELECTED, delete not advertised, unsaved
+state, an existing edit/delete or owed removal, revision below 1, or this phone's
+sending/uncertain/queued/running turn there) and leaves the selected conversation
+first. The rest wait in an in-memory queue that is never persisted: process loss
+before writing sends nothing and the rows come back. Each queued delete is written
+(fresh UUIDv7, the revision the user saw) and sent only when a slot is free and
+nothing is in flight; queued rows and the one in flight are hidden from the
+published list, so a refresh cannot show them. When nothing in flight can free a
+slot, the queue is given back (rows shown, `STORAGE_FULL_PENDING_ITEMS`).
+Accepted: the intent is replaced by the exact DELETED eviction (or turns RETIRED at
+the eviction limit), the row drops and `evictOwed` runs. `conflict`/`not_found` are
+STALE_SNAPSHOT; a complete, unfiltered refreshed list without the row clears it,
+otherwise Delete again writes a new intent with the fresh revision and a new id.
+`busy` is BUSY, `permission_denied` is REFUSED with the usual stop and eviction,
+and a lost or timed-out answer is UNKNOWN. A written delete is never resent by
+itself: only `retryMetadata` (same id, answered by the server's journal) resends it.
+
+SnapshotCodec document format 5 retains bounded metadata intents (edits and canonical deletes) and history eviction obligations
 in the same aggregate and adds the reserved exact deletion slot. Format 1 remains readable without inventing either section;
 voice captures and all pre-existing sections are carried explicitly on every write.
-Older document-format1/2/3 readers fail closed on document4; formats1/2/3 remain readable by this writer. Text cache schema 3 and reviewed legacy
+Older document-format1/2/3/4 readers fail closed on document5; formats1/2/3/4 remain readable by this writer. Text cache schema 3 and reviewed legacy
 handling are documented in history-export-format.md. No server production, protocol
 method, permission or transport implementation change was needed for Task4.
 

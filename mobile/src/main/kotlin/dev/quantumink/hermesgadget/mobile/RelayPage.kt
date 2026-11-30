@@ -49,6 +49,10 @@ internal class RelayActions(
     val editMetadata: (String, String?, Boolean?) -> Unit = { _, _, _ -> },
     val retryMetadata: (String) -> Unit = {},
     val abandonMetadata: (String) -> Unit = {},
+    /** Permanent (canonical) delete of these conversations; rows whose deleteBlock is not NONE are ignored. */
+    val deleteConversations: (List<String>) -> Unit = {},
+    /** After a stale answer: a new delete with the refreshed revision and a new request id. */
+    val deleteAgain: (String) -> Unit = {},
     val searchRetained: (String) -> Unit = {},
     val openRetained: (String) -> Unit = {},
     val closeRetained: () -> Unit = {},
@@ -478,6 +482,7 @@ private fun MetadataIntents(relay: RelayUiState, actions: RelayActions) {
                 MetadataStatus.UNAVAILABLE -> "Route unavailable. Stop retrying this edit."
                 MetadataStatus.EXPIRED -> "Edit ID spent. Refresh before a new edit."
                 MetadataStatus.REFUSED -> "Hermes refused this edit."
+                MetadataStatus.BUSY -> "Not deleted: a reply is still running in it. Try again when it's done."
             }
         )
         intent.coreCommitted?.let {

@@ -88,6 +88,7 @@ import dev.quantumink.hermesgadget.protocol.relay.state.TurnEntry
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnKey
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnLedger
 import dev.quantumink.hermesgadget.protocol.relay.state.TurnPhase
+import dev.quantumink.hermesgadget.protocol.relay.state.TurnStatus
 import dev.quantumink.hermesgadget.protocol.relay.voice.AbortCode
 import dev.quantumink.hermesgadget.protocol.relay.voice.AdmissionOutcome
 import dev.quantumink.hermesgadget.protocol.relay.voice.BeginOutcome
@@ -786,6 +787,8 @@ class RelayController(
             discardDeferredEvents()
             inboxInput = null
             existingInboxBinding = null
+            // Its answer can no longer be applied: the edit or delete stays unconfirmed (never resent by itself).
+            metadataSending = null
             field = value
         }
 
@@ -847,6 +850,23 @@ class RelayController(
     private var historyChainStarted = false
     private var historyListing = ""
     private var metadataSending: RequestId? = null
+
+    /**
+     * One delete the user asked for that is not written yet. Memory only, never persisted: if the process dies first,
+     * nothing was sent and the row comes back on the next list. [revision] is the row the user saw.
+     */
+    private class QueuedDelete(
+        val namespace: HistoryNamespace,
+        val conversationId: ConversationId,
+        val revision: Long,
+        /** The stale delete intent of the same row this one replaces in its own slot (Delete again). */
+        val replaces: RequestId? = null
+    ) {
+        override fun toString(): String = "QueuedDelete(redacted)"
+    }
+
+    /** Deletes waiting for a free intent slot and for the single metadata flight; written and sent oldest first. */
+    private val deleteQueue = ArrayDeque<QueuedDelete>()
 
     /** Last retired outcome for this foreground only; it is not a pending operation or removal authority. */
     private var retiredMetadataOutcome: MetadataIntent? = null
@@ -965,10 +985,12 @@ class RelayController(
         if (this.foregroundSession != foregroundSession) {
             selectionReservation = null
             endSession(attachAgain = false)
+            deleteQueue.clear()
             this.foregroundSession = foregroundSession
         }
         if (this.identity != identity) {
             endSession(attachAgain = false)
+            deleteQueue.clear()
             this.identity = identity
             clock = null
             info = null
@@ -1066,6 +1088,7 @@ class RelayController(
         if (!commitSection(section.with(record))) return@post publish()
         if (!on) {
             endSession(attachAgain = false)
+            deleteQueue.clear()
             transcript.clear()
             conversations.clear()
             retained = emptyList()
@@ -1158,6 +1181,7 @@ class RelayController(
             load()
         }
         evictOwed()
+        pumpDeletes()
         publish()
     }
 
@@ -1223,6 +1247,7 @@ class RelayController(
     fun hide(expectedSession: Long? = null) = post {
         if (expectedSession != null && foregroundSession != expectedSession) return@post
         endSession(attachAgain = false)
+        deleteQueue.clear()
         speaker = null
         transport = null
         channel = RelayChannelState.Closed
@@ -1451,6 +1476,9 @@ class RelayController(
         ) {
             return@post
         }
+        if (deleteQueue.any { it.namespace == namespace && it.conversationId.value == conversationId }) {
+            return@post
+        }
         if (baseSection().intents.any {
                 it.namespace == namespace &&
                     it.conversationId.value == conversationId
@@ -1489,7 +1517,9 @@ class RelayController(
                     it.requestId.value == requestId
             }
                 ?: return@post
-        if (intent.retryable) sendMetadata(intent)
+        if (intent.retryable && (!intent.delete || leftBeforeDelete(intent.conversationId))) {
+            sendMetadata(intent)
+        }
         publish()
     }
 
@@ -1523,25 +1553,208 @@ class RelayController(
             base.withoutIntent(intent)
         } ?: return@post publish()
         transport?.invalidatePending()
-        metadataSending = null
+        // Another edit or delete still in flight keeps the single flight; only the abandoned one ends here.
+        if (metadataSending == intent.requestId) metadataSending = null
         if (commitSection(section) && intent.status == MetadataStatus.RETIRED) evictOwed()
+        pumpDeletes()
         publish()
     }
 
-    private fun sendMetadata(intent: MetadataIntent) {
+    /**
+     * Permanently deletes these conversations (canonical: every device's copy goes). Ids whose [DeleteBlock] is not
+     * NONE are ignored. The selected conversation is left first. The rest queue in memory and are written as durable
+     * intents and sent one at a time, each with a fresh request id and the revision of the row the user saw.
+     */
+    fun deleteConversations(conversationIds: List<String>) {
+        val asked = conversationIds.toList() // the caller's list is copied before it crosses threads
+        post { queueDeletes(asked) }
+    }
+
+    private fun queueDeletes(conversationIds: List<String>) {
+        val owner = namespace() ?: return publish()
+        val blockOf = deleteRules(phase())
+        val wanted = LinkedHashMap<String, Long>()
+        for (raw in conversationIds) {
+            val item = itemFor(raw) ?: continue
+            if (raw !in wanted && blockOf(item) == DeleteBlock.NONE) {
+                wanted[raw] = item.revision
+            }
+        }
+        val selected = record()?.selectedConversationId
+        if (selected != null && selected.value in wanted && !leftBeforeDelete(selected)) {
+            wanted.remove(selected.value) // the selection could not be released; that one is not deleted
+        }
+        for ((raw, revision) in wanted) {
+            val id = ConversationId.of(raw) ?: continue
+            deleteQueue.addLast(QueuedDelete(owner, id, revision))
+        }
+        pumpDeletes()
+        publish()
+    }
+
+    /**
+     * After a stale answer (the row changed on another device): a NEW delete of that row with its refreshed revision
+     * and a new request id. It takes the old intent's slot when it is written. A lost answer is retried with
+     * [retryMetadata] instead (same id).
+     */
+    fun deleteAgain(conversationId: String) = post {
+        val owner = namespace() ?: return@post publish()
+        val stale = baseSection().intents.firstOrNull {
+            it.delete && it.namespace == owner && it.conversationId.value == conversationId &&
+                it.status in DELETE_AGAIN
+        } ?: return@post publish()
+        val item = itemFor(conversationId) ?: return@post publish()
+        if (deleteRules(phase(), ignoring = stale.requestId)(item) != DeleteBlock.NONE ||
+            !leftBeforeDelete(stale.conversationId)
+        ) {
+            return@post publish()
+        }
+        deleteQueue.addLast(
+            QueuedDelete(owner, stale.conversationId, item.revision, replaces = stale.requestId)
+        )
+        pumpDeletes()
+        publish()
+    }
+
+    /** The row as the controller knows it: listed, the selected summary, or the bare stored selection (revision 0). */
+    private fun itemFor(conversationId: String): ConversationItem? =
+        conversations.firstOrNull { it.id == conversationId }
+            ?: selectedSummary?.takeIf { it.id == conversationId }
+            ?: record()?.selectedConversationId?.takeIf { it.value == conversationId }?.let {
+                ConversationItem(it.value, null, 0, true)
+            }
+
+    /** A delete never runs inside the open conversation: it is left first (the existing leave path). */
+    private fun leftBeforeDelete(conversationId: ConversationId): Boolean {
+        if (record()?.selectedConversationId != conversationId) return true
+        leaveConversation()
+        return record()?.selectedConversationId != conversationId
+    }
+
+    /** Rows hidden from the published list: queued deletes and the delete in flight. A refresh never shows them. */
+    private fun hiddenDeletes(owner: HistoryNamespace?): Set<String> {
+        if (owner == null) return emptySet()
+        val sending = metadataSending
+        return deleteQueue.filter { it.namespace == owner }.map { it.conversationId.value }.toSet() +
+            baseSection().intents.filter {
+                it.delete && it.namespace == owner && it.requestId == sending
+            }.map { it.conversationId.value }
+    }
+
+    /**
+     * The [DeleteBlock] of every row in [phase], computed once per publish. A row is UNAVAILABLE while an edit or delete
+     * of it exists ([ignoring] one stale delete being replaced), it is queued, or its removal is owed.
+     */
+    private fun deleteRules(
+        phase: RelayPhase,
+        ignoring: RequestId? = null
+    ): (ConversationItem) -> DeleteBlock {
+        val owner = namespace()
+        if (owner == null || (phase != RelayPhase.READY && phase != RelayPhase.SELECTED) ||
+            !supports(RelayMethod.CONVERSATION_DELETE) || unsaved
+        ) {
+            return { DeleteBlock.UNAVAILABLE }
+        }
+        val removals = (durableRemovals() + listOfNotNull(undurableDeletion)).filter {
+            it.namespace == owner
+        }
+        if (removals.any { it.conversationId == null }) return { DeleteBlock.UNAVAILABLE }
+        val taken = baseSection().intents.filter {
+            it.namespace == owner && it.requestId != ignoring
+        }.map { it.conversationId.value }.toSet() +
+            deleteQueue.filter { it.namespace == owner }.map { it.conversationId.value } +
+            removals.mapNotNull { it.conversationId }
+        // This phone's unfinished turns there: the server would refuse the delete as busy.
+        val running = scope()?.let { scope ->
+            runtime?.ledger?.entriesFor(scope)?.filter { it.status in UNFINISHED_TURNS }?.map {
+                it.key.conversation.conversationId.value
+            }
+        }.orEmpty().toSet()
+        return { item ->
+            when {
+                item.id in taken -> DeleteBlock.UNAVAILABLE
+                item.revision < 1 -> DeleteBlock.REFRESH_FIRST
+                item.id in running -> DeleteBlock.TURN_RUNNING
+                else -> DeleteBlock.NONE
+            }
+        }
+    }
+
+    /**
+     * Writes the next queued delete as a durable intent and sends it, while an intent slot is free and nothing else is
+     * in flight. Runs after every metadata answer, a freed slot and a fresh list. It never resends a written intent: a
+     * written delete whose answer was lost waits for the user ([retryMetadata]). A queue that can never be written is
+     * given back to the list with a notice instead of hiding its rows.
+     */
+    private fun pumpDeletes() {
+        val owner = namespace()
+        deleteQueue.removeAll { it.namespace != owner }
+        while (deleteQueue.isNotEmpty() && metadataSending == null) {
+            if (!isReady() || unsaved) return // waits: the next fresh list or storage retry continues it
+            if (!supports(RelayMethod.CONVERSATION_DELETE)) {
+                return giveBackDeletes(RelayNotice.SERVER_ERROR)
+            }
+            val next = deleteQueue.first()
+            val section = baseSection()
+            val existing = section.intents.firstOrNull {
+                it.namespace == next.namespace && it.conversationId == next.conversationId
+            }
+            if ((existing != null && existing.requestId != next.replaces) ||
+                blocked(next.conversationId.value)
+            ) {
+                deleteQueue.removeFirst() // an edit or delete of that row exists, or it is gone: never replaced
+                continue
+            }
+            // Nothing in flight can free a slot: every one is held by an edit or by a delete that needs the user.
+            if (existing == null && section.intents.size >= MAX_METADATA_INTENTS) {
+                return giveBackDeletes(RelayNotice.STORAGE_FULL_PENDING_ITEMS)
+            }
+            val at = now() ?: return giveBackDeletes(RelayNotice.CLOCK_UNAVAILABLE)
+            val id = (RequestIds.mint(at, entropy) as? MintResult.Minted)?.id
+                ?: return giveBackDeletes(RelayNotice.CLOCK_UNAVAILABLE)
+            deleteQueue.removeFirst()
+            val intent = MetadataIntent(
+                next.namespace,
+                next.conversationId,
+                id,
+                next.revision,
+                null,
+                null,
+                at.serverMs,
+                delete = true
+            )
+            if (!sendMetadata(intent)) {
+                deleteQueue.clear() // the refused write set its own notice; the rows come back
+                return
+            }
+        }
+    }
+
+    /** The queued deletes did not happen: their rows show again, with the reason. Nothing of them was sent. */
+    private fun giveBackDeletes(why: RelayNotice) {
+        deleteQueue.clear()
+        notice = why
+    }
+
+    /** Writes [intent] durably, then sends it; true when it was sent. One edit or delete is in flight at a time. */
+    private fun sendMetadata(intent: MetadataIntent): Boolean {
+        val method =
+            if (intent.delete) RelayMethod.CONVERSATION_DELETE else RelayMethod.CONVERSATION_UPDATE
         if (!isReady() || blocked(intent.conversationId.value) || unsaved ||
-            !supports(RelayMethod.CONVERSATION_UPDATE) ||
+            !supports(method) ||
             intent.namespace != namespace() ||
             metadataSending != null
         ) {
-            return
+            return false
         }
-        val item =
-            conversations.firstOrNull { it.id == intent.conversationId.value }
-                ?: selectedSummary?.takeIf { it.id == intent.conversationId.value }
-        if (item == null || !item.canContinue || item.metadataState != null) return
+        if (!intent.delete) {
+            val item =
+                conversations.firstOrNull { it.id == intent.conversationId.value }
+                    ?: selectedSummary?.takeIf { it.id == intent.conversationId.value }
+            if (item == null || !item.canContinue || item.metadataState != null) return false
+        }
         // Deliberate retry keeps the ORIGINAL revision/body. A refresh never rebases it.
-        val rt = runtime ?: return
+        val rt = runtime ?: return false
         val selectedScope = record()?.scope()
         val next = rt.copy(
             section = baseSection().withIntent(intent),
@@ -1550,7 +1763,7 @@ class RelayController(
                     it.scope.conversation.conversationId == intent.conversationId
             }
         )
-        if (!adopt(next)) return
+        if (!adopt(next)) return false
         retiredMetadataOutcome = null
         // A possibly executed mutation invalidates its old cursors, even if its reply is lost.
         if (record()?.selectedConversationId == intent.conversationId) {
@@ -1565,6 +1778,10 @@ class RelayController(
         listing = false
         cacheReview = null
         metadataSending = intent.requestId
+        if (intent.delete) {
+            requestDelete(intent)
+            return true
+        }
         request(intent.call()) { result ->
             if (baseSection().intents.none {
                     it.namespace == intent.namespace &&
@@ -1636,8 +1853,106 @@ class RelayController(
                     refreshList()
                 }
             }
+            // Never onto a socket that just closed: the next fresh list continues the queue.
+            if (result !is RelayCallResult.Closed) pumpDeletes()
             publish()
         }
+        return true
+    }
+
+    /**
+     * The answer to one canonical delete. Accepted: the row is gone for good and its phone copy is evicted. Anything
+     * else keeps the intent with a distinct status and shows the row again; nothing is ever resent by itself.
+     */
+    private fun requestDelete(intent: MetadataIntent) {
+        request(intent.deleteCall()) { result ->
+            if (baseSection().intents.none {
+                    it.namespace == intent.namespace &&
+                        it.requestId == intent.requestId
+                }
+            ) {
+                return@request
+            }
+            metadataSending = null
+            val outcome = (result as? RelayCallResult.Outcome)?.outcome
+            if (outcome is RelayOutcome.Success) {
+                deleteAccepted(intent)
+            } else {
+                val error = (outcome as? RelayOutcome.Failed)?.error
+                val status = when {
+                    // Lost, timed out, refused locally, uncorrelated or unreadable: it may have applied.
+                    error == null -> MetadataStatus.UNKNOWN
+                    // The server reports "revision changed" and "gone" the same way.
+                    error.code == RelayErrorCode.CONFLICT || error.code == RelayErrorCode.NOT_FOUND ->
+                        MetadataStatus.STALE_SNAPSHOT
+                    error.code == RelayErrorCode.BUSY -> MetadataStatus.BUSY
+                    error.code == RelayErrorCode.EXPIRED -> MetadataStatus.EXPIRED
+                    error.action == RelayErrorAction.STOP_AND_EVICT_SCOPE ||
+                        error.action == RelayErrorAction.INVALIDATE_PROFILE_AND_REVIEW ->
+                        MetadataStatus.REFUSED
+                    error.action == RelayErrorAction.RETRY_SAME_REQUEST -> MetadataStatus.TRANSIENT
+                    error.code == RelayErrorCode.INVALID_REQUEST ||
+                        error.code == RelayErrorCode.UNSUPPORTED -> MetadataStatus.REFUSED
+                    else -> MetadataStatus.UNKNOWN
+                }
+                runtime?.let {
+                    advance(it.copy(section = it.section.withIntent(intent.copy(status = status))))
+                }
+                // Any delete outcome invalidates old public list cursor chains (as an edit does).
+                listOperation++
+                listCursor = null
+                cacheReview = null
+                if (error != null && (
+                        error.action == RelayErrorAction.STOP_AND_EVICT_SCOPE ||
+                            error.action == RelayErrorAction.INVALIDATE_PROFILE_AND_REVIEW
+                        )
+                ) {
+                    commonError(error, null, 0)
+                    return@request publish()
+                }
+            }
+            // Never onto a socket that just closed: the next fresh list continues the queue.
+            if (result is RelayCallResult.Closed) return@request publish()
+            pumpDeletes()
+            // The last answer of a batch reads the list again: a stale row shows its fresh revision or is gone.
+            if (result is RelayCallResult.Outcome && metadataSending == null &&
+                deleteQueue.isEmpty() && canList()
+            ) {
+                refreshList()
+            }
+            publish()
+        }
+    }
+
+    /** Remove the intent, owe the exact DELETED eviction (both devices' copies are invalid now), drop the row, evict. */
+    private fun deleteAccepted(intent: MetadataIntent) {
+        val owner = intent.namespace
+        val target = intent.conversationId
+        if (owner == namespace() && record()?.selectedConversationId == target) {
+            // Defensive: a delete leaves its conversation first. One selected again uses its reserved deletion byte.
+            conversationDeleted(owner, target)
+            runtime?.takeIf { rt ->
+                rt.section.intents.any { it.namespace == owner && it.requestId == intent.requestId }
+            }?.let { advance(it.copy(section = it.section.withoutIntent(intent))) }
+            return
+        }
+        val rt = runtime ?: return
+        val obligation = HistoryEviction(owner, target.value, EvictionKind.DELETED)
+        val section = try {
+            rt.section.owing(obligation).withoutIntent(intent)
+        } catch (_: HistoryFailure) {
+            // At the eviction limit the intent itself turns RETIRED: exact durable deletion evidence in its own slot.
+            rt.section.withIntent(intent.copy(status = MetadataStatus.RETIRED))
+        }
+        advance(rt.copy(section = section))
+        listOperation++
+        listCursor = null
+        cacheReview = null
+        conversations.removeAll { it.id == target.value }
+        if (selectedSummary?.id == target.value) selectedSummary = null
+        if (retainedSelected?.id == target.value) retainedSelected = null
+        retained = retained.filterNot { it.id == target.value }
+        evictOwed()
     }
 
     private fun loadRetained() {
@@ -3080,6 +3395,7 @@ class RelayController(
 
     private fun stopScope() {
         endSession(attachAgain = false)
+        deleteQueue.clear()
         token = null
         transcript.clear()
         conversations.clear()
@@ -3198,6 +3514,7 @@ class RelayController(
 
     private fun requireReview() {
         transport?.invalidatePending()
+        deleteQueue.clear()
         voiceReviewRequired()
         listOperation++
         listCursor = null
@@ -3374,6 +3691,8 @@ class RelayController(
                         ) {
                             listPage(listCursor, 0, operation)
                         }
+                        // A fresh list (after a reconnect too) continues queued deletes.
+                        if (!listing) pumpDeletes()
                     }
                     is RelayOutcome.Failed -> {
                         if (outcome.error.action == RelayErrorAction.STOP_AND_EVICT_SCOPE ||
@@ -3424,9 +3743,13 @@ class RelayController(
 
     private fun onListed(page: ConversationPage, first: Boolean) {
         if (first) conversations.clear()
+        var truncated = false
         for (item in page.items) {
             if (blocked(item.conversationId.value)) continue
-            if (conversations.size >= MAX_LISTED) break
+            if (conversations.size >= MAX_LISTED) {
+                truncated = true
+                break
+            }
             val view = itemView(item)
             conversations.removeAll { it.id == view.id }
             conversations.add(view)
@@ -3442,6 +3765,25 @@ class RelayController(
             }
         if (next != null && listCursor == null) notice = RelayNotice.HISTORY_INCOMPLETE
         if (notice == RelayNotice.BUSY_TRY_AGAIN) notice = RelayNotice.NONE
+        val complete = next == null && !truncated && (page.unavailableCount ?: 0) == 0 &&
+            page.unavailable.isEmpty() && onlineQuery == null && bookmarkFilter == null
+        if (complete) clearGoneDeletes()
+    }
+
+    /**
+     * A stale delete whose row the COMPLETE, unfiltered list no longer has was deleted elsewhere: its intent just
+     * clears. A partial or filtered list proves nothing, so the intent stays.
+     */
+    private fun clearGoneDeletes() {
+        val owner = namespace() ?: return
+        val gone = baseSection().intents.filter { intent ->
+            intent.delete && intent.namespace == owner &&
+                intent.status == MetadataStatus.STALE_SNAPSHOT &&
+                intent.requestId != metadataSending &&
+                conversations.none { it.id == intent.conversationId.value }
+        }
+        if (gone.isEmpty()) return
+        commitSection(gone.fold(baseSection()) { section, intent -> section.withoutIntent(intent) })
     }
 
     // -- create ------------------------------------------------------------------------------------------------
@@ -3603,6 +3945,7 @@ class RelayController(
         if (!selectionReplaceable()) return publish()
         val record = record() ?: return
         if (!isReady() || !supports(RelayMethod.CONVERSATION_ATTACH)) return publish()
+        if (id.value in hiddenDeletes(namespace())) return publish()
         if (blocked(id.value) || undurableDeletion != null) {
             notice =
                 if (undurableDeletion !=
@@ -5738,6 +6081,30 @@ class RelayController(
             .take(DIGEST_BYTES).joinToString("") { b -> "%02x".format(b) }
     }
 
+    /** The coarse phase now (what [publish] shows). */
+    private fun phase(): RelayPhase {
+        val record = record()
+        val standing = record?.standing ?: Standing.ACTIVE
+        val ledgerStatus = scope()?.let { runtime?.ledger?.scopeStatus(it) } ?: ScopeStatus.ACTIVE
+        // A selection that is not blocked always has an item (listed, summary or bare), as in [publish].
+        val selected = record?.selectedConversationId?.takeUnless { blocked(it.value) }
+        return when {
+            identity == null -> RelayPhase.OFF
+            stored is Stored.NotLoaded -> RelayPhase.CHECKING
+            stored is Stored.Problem -> RelayPhase.STORAGE_PROBLEM
+            record?.enabled != true -> RelayPhase.OFF
+            standing == Standing.REVIEW_REQUIRED || ledgerStatus == ScopeStatus.NEEDS_REVIEW ->
+                RelayPhase.REVIEW_REQUIRED
+            standing == Standing.STOPPED ||
+                ledgerStatus == ScopeStatus.STOPPED -> RelayPhase.STOPPED
+            unavailable != null -> RelayPhase.UNAVAILABLE
+            attaching -> RelayPhase.ATTACHING
+            token != null && selected != null -> RelayPhase.SELECTED
+            channel is RelayChannelState.Ready && runtime != null -> RelayPhase.READY
+            else -> RelayPhase.CONNECTING
+        }
+    }
+
     private fun publish() {
         if (admittedWriter != writerEpoch()) return
         val record = record()
@@ -5748,29 +6115,18 @@ class RelayController(
             retained = retained.filterNot { removalOwed(owner, it.id) }
             if (retainedSelected?.let { removalOwed(owner, it.id) } == true) retainedSelected = null
         }
+        val phase = phase()
+        val blockOf = deleteRules(phase)
+        fun shown(item: ConversationItem) = item.copy(deleteBlock = blockOf(item))
         val selectedId = record?.selectedConversationId?.takeUnless { blocked(it.value) }
         val selectedItem = selectedId?.let { id ->
-            conversations.firstOrNull { it.id == id.value }
-                ?: selectedSummary?.takeIf { it.id == id.value }
-                ?: ConversationItem(id.value, null, 0, true)
+            shown(
+                conversations.firstOrNull { it.id == id.value }
+                    ?: selectedSummary?.takeIf { it.id == id.value }
+                    ?: ConversationItem(id.value, null, 0, true)
+            )
         }
-        val standing = record?.standing ?: Standing.ACTIVE
-        val ledgerStatus = scope()?.let { runtime?.ledger?.scopeStatus(it) } ?: ScopeStatus.ACTIVE
-        val phase = when {
-            identity == null -> RelayPhase.OFF
-            stored is Stored.NotLoaded -> RelayPhase.CHECKING
-            problem != null -> RelayPhase.STORAGE_PROBLEM
-            !enabled -> RelayPhase.OFF
-            standing == Standing.REVIEW_REQUIRED || ledgerStatus == ScopeStatus.NEEDS_REVIEW ->
-                RelayPhase.REVIEW_REQUIRED
-            standing == Standing.STOPPED ||
-                ledgerStatus == ScopeStatus.STOPPED -> RelayPhase.STOPPED
-            unavailable != null -> RelayPhase.UNAVAILABLE
-            attaching -> RelayPhase.ATTACHING
-            token != null && selectedItem != null -> RelayPhase.SELECTED
-            channel is RelayChannelState.Ready && runtime != null -> RelayPhase.READY
-            else -> RelayPhase.CONNECTING
-        }
+        val hidden = hiddenDeletes(owner)
         val pending = record?.createIntent
         val scope = scope()
         ui = RelayUiState(
@@ -5782,7 +6138,7 @@ class RelayController(
             storage = problem,
             pinnedDigest = digest(record?.pinnedProfileId),
             observedDigest = digest(record?.observedProfileId),
-            conversations = conversations.toList(),
+            conversations = conversations.filterNot { it.id in hidden }.map(::shown),
             hasMore = listCursor != null,
             listing = listing,
             onlineQuery = onlineQuery.orEmpty(),
@@ -5907,6 +6263,20 @@ class RelayController(
             RelayMethod.EVENTS_READ
         )
         const val MAX_LISTED = 100
+
+        /** The stored metadata intent slots ([ControllerSection.intents]); edits and deletes share them. */
+        const val MAX_METADATA_INTENTS = 16
+
+        /** A delete is refused while this phone has a turn in one of these states there. */
+        val UNFINISHED_TURNS = setOf(
+            TurnStatus.SENDING,
+            TurnStatus.UNCERTAIN,
+            TurnStatus.QUEUED,
+            TurnStatus.RUNNING
+        )
+
+        /** Stale answers: Delete again writes a NEW intent with the fresh revision and a new id. */
+        val DELETE_AGAIN = setOf(MetadataStatus.STALE_SNAPSHOT, MetadataStatus.UNAVAILABLE)
         const val MAX_TASKS = 100
         const val MAX_LINES = 400
         const val MAX_CHARS = 524_288L

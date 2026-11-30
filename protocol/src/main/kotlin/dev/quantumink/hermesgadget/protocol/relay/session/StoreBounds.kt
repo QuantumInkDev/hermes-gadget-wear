@@ -102,14 +102,15 @@ object StoreBounds {
 
     val historyNamespaceMax: Long =
         string(SCOPE_KEY_BYTES) * 2 + string(URL_BYTES) + string(UUID_BYTES) + 8
+    /** Ends with the two core-result bytes and (format 5) the delete flag. */
     val metadataIntentMax: Long =
         historyNamespaceMax + string(UUID_BYTES) * 2 + 8 + nullableString(4096) + 2 + 8 +
             string(ENUM_BYTES) +
-            2
+            2 + 1
     val historyEvictionMax: Long =
         historyNamespaceMax + nullableString(UUID_BYTES) + string(ENUM_BYTES)
 
-    /** The size of a format 4 / aggregate version 2 document with every collection empty. */
+    /** The size of a format 5 / aggregate version 2 document with every collection empty. */
     fun emptyDocumentBytes(): Long = HEADER_BYTES + TRAILER_BYTES + COUNTS_BYTES + 1
 
     /** Every collection at its limit and every string at its cap; turn text bounded by the ledger-wide total. */

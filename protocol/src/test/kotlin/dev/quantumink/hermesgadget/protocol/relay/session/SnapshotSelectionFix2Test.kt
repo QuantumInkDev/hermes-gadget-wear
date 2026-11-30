@@ -24,6 +24,12 @@ class SnapshotSelectionFix2Test {
         ) +
             current.copyOfRange(current.size - 4, current.size)
         ).also { it[5] = 3 }
+
+    /** Format 4 has no delete flag: [current] holds one intent, no eviction, no emergency record, one enrollment. */
+    private fun format4(current: ByteArray) = (
+        current.copyOfRange(0, current.size - 9) +
+            current.copyOfRange(current.size - 8, current.size)
+        ).also { it[5] = 4 }
     private fun intent(core: Boolean?, status: MetadataStatus = MetadataStatus.PENDING) =
         MetadataIntent(
             owner, Dto.otherConversation,
@@ -103,7 +109,7 @@ class SnapshotSelectionFix2Test {
     @Test fun legacyTwoAndThreeKeepMetadataAndNeverInventSelectionDeletion() {
         for (format in listOf(2, 3)) {
             val expected = ControllerSection(listOf(record), listOf(intent(true)))
-            var old = legacy3(bytes(expected), 1)
+            var old = legacy3(format4(bytes(expected)), 1)
             if (format ==
                 2
             ) {
@@ -187,7 +193,7 @@ class SnapshotSelectionFix2Test {
         assertEquals(1, f.frames("relay.conversation.attach").size)
         f.attachTo(Dto.binding(1))
         assertTrue(f.ui.canSend)
-        assertEquals(4, store.bytes!![5].toInt())
+        assertEquals(SnapshotCodec.FORMAT_VERSION, store.bytes!![5].toInt())
     }
 
     @Test fun failedLegacyReservationRefusesSubscriptionAndRecovers() =

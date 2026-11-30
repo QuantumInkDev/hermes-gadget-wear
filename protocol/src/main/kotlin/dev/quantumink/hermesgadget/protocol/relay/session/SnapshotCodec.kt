@@ -84,7 +84,8 @@ sealed interface DecodeResult {
 object SnapshotCodec {
     const val MAGIC = 0x52533300
     const val TRAILER = 0x454E4400
-    const val FORMAT_VERSION = 4
+    /** 5 adds one delete flag per metadata intent; 1..4 are still read (their intents are edits). */
+    const val FORMAT_VERSION = 5
 
     fun encode(document: RelayDocument): EncodeResult = try {
         EncodeResult.Encoded(Writer.run(document))
@@ -279,6 +280,7 @@ object SnapshotCodec {
                 string(item.status.name, StoreBounds.ENUM_BYTES, path)
                 bool(item.coreCommitted != null)
                 bool(item.coreCommitted ?: false) // fixed reserved result byte, even before a reply
+                bool(item.delete)
             }
             count(section.evictions.size, 64, "history.evictions")
             section.evictions.forEachIndexed { index, item ->
@@ -656,10 +658,11 @@ object SnapshotCodec {
                 val coreValue = if (hasCore || format >= 4) bool(path) else false
                 if (!hasCore && coreValue) corrupt(path)
                 val core = if (hasCore) coreValue else null
+                val delete = if (format >= 5) bool(path) else false
                 try {
                     MetadataIntent(
                         namespace, conversation, request, revision, title, bookmark,
-                        prepared, status, core
+                        prepared, status, core, delete
                     )
                 } catch (
                     _: IllegalArgumentException

@@ -1341,6 +1341,8 @@ class PhoneConversation @JvmOverloads constructor(
             editMetadata = { id, title, bookmark -> run { it.editMetadata(id, title, bookmark) } },
             retryMetadata = { id -> run { it.retryMetadata(id) } },
             abandonMetadata = { id -> run { it.abandonMetadata(id) } },
+            deleteConversations = { ids -> run { it.deleteConversations(ids) } },
+            deleteAgain = { id -> run { it.deleteAgain(id) } },
             searchRetained = { query -> run { it.searchRetained(query) } },
             openRetained = { id -> run { it.openRetained(id) } },
             closeRetained = { run { it.closeRetained() } },

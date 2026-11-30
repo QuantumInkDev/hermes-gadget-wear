@@ -85,6 +85,21 @@ enum class RelayNotice {
     VOICE_UNAVAILABLE
 }
 
+/** Whether a listed conversation may be deleted right now, and if not, why. Read-only rows may be deleted. */
+enum class DeleteBlock {
+    /** Delete is offered. */
+    NONE,
+
+    /** The row's public revision is not known yet (below 1): refresh the list first. */
+    REFRESH_FIRST,
+
+    /** This phone has an unfinished turn there (sending, uncertain, queued or running): wait for the reply first. */
+    TURN_RUNNING,
+
+    /** Not now: not connected and ready, the server does not offer delete, state is unsaved, or an edit/delete exists. */
+    UNAVAILABLE
+}
+
 data class ConversationItem(
     val id: String,
     val title: String?,
@@ -92,7 +107,8 @@ data class ConversationItem(
     val canContinue: Boolean,
     val revision: Long = 0,
     val bookmarked: Boolean = false,
-    val metadataState: MetadataState? = null
+    val metadataState: MetadataState? = null,
+    val deleteBlock: DeleteBlock = DeleteBlock.UNAVAILABLE
 ) {
     override fun toString(): String = "ConversationItem(id=$id, redacted)"
 }
