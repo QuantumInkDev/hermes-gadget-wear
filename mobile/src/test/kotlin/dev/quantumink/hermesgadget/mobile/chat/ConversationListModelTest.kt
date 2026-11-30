@@ -262,4 +262,44 @@ class ConversationListModelTest {
         val full = relayNoticeText(RelayNotice.STORAGE_FULL_PENDING_ITEMS)
         assertTrue(full, full.contains("messages") && full.contains("deletes") && full.contains("stop tracking"))
     }
+
+    /** "Delete again" goes through the Undo window like every delete: only the window's end sends it. */
+    @Test
+    fun deleteAgainIsSentOnlyWhenItsUndoWindowEnds() {
+        var now = 0L
+        val pending = PendingDeletes { now }
+        val fresh = ArrayList<String>()
+        val same = ArrayList<String>()
+        val send = { fix: DeleteFix -> deleteAgainSend(fix, "request-1", { fresh += it }, { same += it }) }
+        pending.start(listOf(conversation(1)), listOf("Title 1"), 5_000L, send(DeleteFix.DELETE_AGAIN_FRESH))
+        assertEquals(setOf(conversation(1)), pending.hidden.value)
+        now = 4_999L
+        pending.tick()
+        assertTrue(fresh.isEmpty())
+        pending.undo()
+        now = 10_000L
+        pending.tick()
+        assertTrue(fresh.isEmpty() && same.isEmpty())
+        pending.start(listOf(conversation(1)), listOf("Title 1"), 5_000L, send(DeleteFix.DELETE_AGAIN_FRESH))
+        now = 15_000L
+        pending.tick()
+        assertEquals(listOf(conversation(1)), fresh)
+        pending.start(listOf(conversation(2)), listOf("Title 2"), 5_000L, send(DeleteFix.DELETE_AGAIN_SAME))
+        now = 20_000L
+        pending.tick()
+        assertEquals(listOf("request-1"), same)
+        assertEquals(listOf(conversation(1)), fresh)
+    }
+
+    /** Retention and the cache review show only where the old Relay page showed them. */
+    @Test
+    fun phoneCopiesControlsShowOnlyWhileRelayIsOnAndNotStoppedOrInReview() {
+        assertTrue(phoneCopiesControlsShown(true, RelayPhase.READY))
+        assertTrue(phoneCopiesControlsShown(true, RelayPhase.SELECTED))
+        assertTrue(phoneCopiesControlsShown(true, RelayPhase.CONNECTING))
+        assertFalse(phoneCopiesControlsShown(true, RelayPhase.STOPPED))
+        assertFalse(phoneCopiesControlsShown(true, RelayPhase.REVIEW_REQUIRED))
+        assertFalse(phoneCopiesControlsShown(false, RelayPhase.READY))
+        assertFalse(phoneCopiesControlsShown(false, RelayPhase.OFF))
+    }
 }

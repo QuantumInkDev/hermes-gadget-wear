@@ -14,8 +14,8 @@ internal sealed interface ThreadItem {
 /**
  * The thread: every transcript line in order, then an outbox bubble for each of this profile's turns the
  * transcript has not caught up with. A completed turn is matched to the newest unclaimed USER line with the same
- * text created at or after its send time (both are server time); that line, if it is the newest matched, is
- * marked answered.
+ * text (leading and trailing whitespace aside: the server may trim what it stores) created at or after its send
+ * time (both are server time); that line, if it is the newest matched, is marked answered.
  */
 internal fun relayThread(transcript: List<TranscriptLine>, turns: List<TurnView>): List<ThreadItem> {
     val claimed = HashSet<String>()
@@ -23,9 +23,10 @@ internal fun relayThread(transcript: List<TranscriptLine>, turns: List<TurnView>
     val outbox = ArrayList<ThreadItem.Outbox>()
     // Newest turn first, so it claims the newest line and an older twin falls to the older line (or stays pending).
     for (turn in turns.filter { !it.previousProfile }.sortedByDescending { it.sentAtMs }) {
+        val text = turn.text.trim()
         val match = if (turn.status == TurnStatus.FINISHED_COMPLETED) {
             transcript.filter {
-                it.role == HistoryRole.USER && it.text == turn.text &&
+                it.role == HistoryRole.USER && it.text.trim() == text &&
                     it.createdAtMs >= turn.sentAtMs && it.id !in claimed
             }.maxByOrNull { it.createdAtMs }
         } else {

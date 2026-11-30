@@ -39,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -126,6 +127,15 @@ internal fun UndoDeletesEffect(pendingDeletes: PendingDeletes, host: SnackbarHos
     }
 }
 
+/**
+ * The Undo bar's host. Its Undo action takes the bar's own text color (`inverseOnSurface`): the default action color
+ * (`inversePrimary`) falls below 4.5:1 on `inverseSurface` in Electronic Moonlight.
+ */
+@Composable
+internal fun UndoSnackbarHost(host: SnackbarHostState, modifier: Modifier = Modifier) {
+    SnackbarHost(host, modifier) { Snackbar(it, actionColor = MaterialTheme.colorScheme.inverseOnSurface) }
+}
+
 private val RELAY_ONLINE = setOf(RelayPhase.READY, RelayPhase.ATTACHING, RelayPhase.SELECTED)
 
 /** Saved conversations: search, filters, the list with delete (swipe, menu, selection) and the Relay-off card. */
@@ -142,7 +152,9 @@ internal fun ConversationsPage(
     back: () -> Unit,
     openChat: () -> Unit,
     newConversation: () -> Unit,
-    startDelete: (List<ConversationItem>) -> Unit
+    startDelete: (List<ConversationItem>) -> Unit,
+    /** A failed delete's fix, through the same Undo window as every delete; the title names it in the bar. */
+    startDeleteAgain: (MetadataIntent, DeleteFix, String?) -> Unit
 ) {
     val relay = state.relay
     val tls = state.profile?.endpoint?.isTls == true
@@ -199,7 +211,7 @@ internal fun ConversationsPage(
                 PageBar(speaker, back, refresh, refreshEnabled = phoneCopies || (online && !relay.listing))
             }
         },
-        snackbarHost = { SnackbarHost(undoHost) },
+        snackbarHost = { UndoSnackbarHost(undoHost) },
         floatingActionButton = {
             if (online && canStartConversation && !selecting && !phoneCopies) {
                 ExtendedFloatingActionButton(
@@ -254,17 +266,17 @@ internal fun ConversationsPage(
                 when {
                     phoneCopies -> {
                         phoneCopyItems(relay, relayActions, openChat)
-                        if (groups) intentGroups(relay, speaker, knownTitles, relayActions)
+                        if (groups) intentGroups(relay, speaker, knownTitles, hidden, relayActions, startDeleteAgain)
                     }
                     online -> savedItems(
-                        relay, sections, speaker, now, selecting, chosen, query, filter, knownTitles,
-                        relayActions, openChat,
+                        relay, sections, speaker, now, selecting, chosen, query, filter, knownTitles, hidden,
+                        relayActions, openChat, startDeleteAgain,
                         toggle = { id -> selection = if (id in chosenIds) chosenIds - id else chosenIds + id },
                         startSelection = { id -> selection = setOf(id) },
                         rename = { renaming = it },
                         delete = { startDelete(listOf(it)) }
                     )
-                    groups -> intentGroups(relay, speaker, knownTitles, relayActions)
+                    groups -> intentGroups(relay, speaker, knownTitles, hidden, relayActions, startDeleteAgain)
                 }
             }
         }
@@ -628,21 +640,25 @@ private fun LazyListScope.intentGroups(
     relay: RelayUiState,
     speaker: String,
     knownTitles: Map<String, String?>,
-    actions: RelayActions
+    hidden: Set<String>,
+    actions: RelayActions,
+    startDeleteAgain: (MetadataIntent, DeleteFix, String?) -> Unit
 ) {
     val orphans = orphanIntents(
         relay.metadataIntents,
         relay.conversations.mapTo(HashSet()) { it.id },
         maybeInFlight = !relay.canEditMetadata
     )
-    if (orphans.deletes.isNotEmpty()) {
+    // One being deleted again is in its Undo window: hidden like any row in it.
+    val deletes = orphans.deletes.filterNot { it.conversationId.value in hidden }
+    if (deletes.isNotEmpty()) {
         item("orphans-label") { SectionLabel("Not confirmed") }
-        items(orphans.deletes, key = { "orphan:" + it.requestId.value }) { intent ->
+        items(deletes, key = { "orphan:" + it.requestId.value }) { intent ->
             val id = intent.conversationId.value
             val title = knownTitles[id] ?: relay.retained.firstOrNull { it.id == id }?.title?.ifBlank { null }
             Column {
                 ListRow(title = title ?: "A conversation", subtitle = "", icon = R.drawable.ic_conversations)
-                DeleteStatus(intent, speaker, listed = false, actions)
+                DeleteStatus(intent, speaker, listed = false, actions) { fix -> startDeleteAgain(intent, fix, title) }
             }
         }
     }
@@ -667,8 +683,10 @@ private fun LazyListScope.savedItems(
     query: String,
     filter: ListFilter,
     knownTitles: Map<String, String?>,
+    hidden: Set<String>,
     actions: RelayActions,
     openChat: () -> Unit,
+    startDeleteAgain: (MetadataIntent, DeleteFix, String?) -> Unit,
     toggle: (String) -> Unit,
     startSelection: (String) -> Unit,
     rename: (ConversationItem) -> Unit,
@@ -712,7 +730,8 @@ private fun LazyListScope.savedItems(
                 toggle = { toggle(row.id) },
                 startSelection = { startSelection(row.id) },
                 rename = { rename(row) },
-                delete = { delete(row) }
+                delete = { delete(row) },
+                deleteAgain = { intent, fix -> startDeleteAgain(intent, fix, row.title) }
             )
         }
     }
@@ -743,7 +762,7 @@ private fun LazyListScope.savedItems(
         }
     }
     unavailableText(relay.listUnavailableCount)?.let { text -> item("unavailable") { Line(text) } }
-    intentGroups(relay, speaker, knownTitles, actions)
+    intentGroups(relay, speaker, knownTitles, hidden, actions, startDeleteAgain)
     // Typed messages of conversations that are not open (today's "Your messages"; inside one, they sit under bubbles).
     if (relay.phase == RelayPhase.READY && relay.turns.isNotEmpty()) {
         item("turns-label") { SectionLabel("Your messages") }
@@ -771,7 +790,8 @@ private fun ConversationRow(
     toggle: () -> Unit,
     startSelection: () -> Unit,
     rename: () -> Unit,
-    delete: () -> Unit
+    delete: () -> Unit,
+    deleteAgain: (MetadataIntent, DeleteFix) -> Unit
 ) {
     val canDelete = item.deleteBlock == DeleteBlock.NONE
     val title = item.title ?: "Untitled"
@@ -840,7 +860,7 @@ private fun ConversationRow(
             )
         }
         if (item.metadataState != null) Line("Metadata unavailable; this row is read only.")
-        deleteIntent?.let { DeleteStatus(it, speaker, listed = true, actions) }
+        deleteIntent?.let { intent -> DeleteStatus(intent, speaker, listed = true, actions) { deleteAgain(intent, it) } }
         edits.forEach { EditStatus(it, relay, actions) }
     }
 }
@@ -913,13 +933,17 @@ internal fun DeleteMenuItem(block: DeleteBlock, onClick: () -> Unit) {
     )
 }
 
-/** A delete that did not go through: the reason, the fix that would act now, and Stop tracking. */
+/**
+ * A delete that did not go through: the reason, the fix that would act now, and Stop tracking. The fix is a delete
+ * too, so [again] starts it through the Undo window ([ChatScreen]); nothing is sent before that window ends.
+ */
 @Composable
 private fun DeleteStatus(
     intent: MetadataIntent,
     speaker: String,
     listed: Boolean,
-    actions: RelayActions
+    actions: RelayActions,
+    again: (DeleteFix) -> Unit
 ) {
     // Listed rows and the orphans shown are never the delete in flight (see orphanIntents).
     val line = shownDeleteLine(intent, speaker, inFlight = false) ?: return
@@ -931,14 +955,8 @@ private fun DeleteStatus(
             color = MaterialTheme.colorScheme.error
         )
         FlowRow {
-            when (deleteFixShown(line, intent, listed)) {
-                DeleteFix.DELETE_AGAIN_FRESH -> TextButton({
-                    actions.deleteAgain(intent.conversationId.value)
-                }, Modifier.heightIn(min = 48.dp)) { Text(deleteFixLabel(intent)) }
-                DeleteFix.DELETE_AGAIN_SAME -> TextButton({
-                    actions.retryMetadata(intent.requestId.value)
-                }, Modifier.heightIn(min = 48.dp)) { Text(deleteFixLabel(intent)) }
-                null -> Unit
+            deleteFixShown(line, intent, listed)?.let { fix ->
+                TextButton({ again(fix) }, Modifier.heightIn(min = 48.dp)) { Text(deleteFixLabel(intent)) }
             }
             TextButton({ actions.abandonMetadata(intent.requestId.value) }, Modifier.heightIn(min = 48.dp)) {
                 Text("Stop tracking")

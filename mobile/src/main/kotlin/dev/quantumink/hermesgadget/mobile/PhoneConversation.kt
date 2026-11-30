@@ -153,8 +153,11 @@ class PhoneConversation @JvmOverloads constructor(
     )
     private val saved = LinkedHashMap<String, Saved>()
 
-    /** The delete Undo window: memory only. A batch never outlives the visit it was started in ([hide] commits it). */
-    internal val pendingDeletes = PendingDeletes(System::currentTimeMillis)
+    /**
+     * The delete Undo window: memory only. A batch never outlives the visit it was started in ([hide] commits it). Its
+     * clock is monotonic: a wall-clock change never ends the window early or stretches it.
+     */
+    internal val pendingDeletes = PendingDeletes(SystemClock::elapsedRealtime)
 
     /**
      * After [hide], while committed deletes are still being sent: only the socket and the Relay session stay, until the
@@ -302,9 +305,9 @@ class PhoneConversation @JvmOverloads constructor(
     @Synchronized fun open(profile: EndpointProfile, page: CatalogPage? = null) {
         // The same chat shown again while its deletes are still being sent carries on: no reconnect, nothing reset.
         if (resumeDrain(profile, page)) return
-        val previousEndpoint = mutable.value.profile?.endpoint?.url
         // The old profile's Undo batch commits here, through its own send, before the switch. A drain of the old
-        // connection ends here too: whatever it had not sent is counted as not sent, as before.
+        // connection ends here too: whatever it had not sent is counted as not sent for that profile (the controller
+        // keeps the count per profile and shows it again when that chat returns).
         closeNow()
         if (profile.endpoint.url !in saved && saved.size >= 32) saved.remove(saved.keys.first())
         val previous = saved.getOrPut(profile.endpoint.url) { Saved() }
@@ -322,10 +325,6 @@ class PhoneConversation @JvmOverloads constructor(
         // A withdrawn lease takes the controller's transport with it: nothing is left to drain, so it closes at once.
         relayForeground = PhoneRelay.foreground(getApplication()) { closeNow() }
         relaySession.open(profile.endpoint.url, relayForeground)
-        // The "weren't deleted" count is not kept per profile: another profile's chat never shows this one's.
-        if (previousEndpoint != null && previousEndpoint != profile.endpoint.url) {
-            relaySession.acknowledgeDeletesNotSent()
-        }
         // An enrolled phone shows its saved Relay setting right away. Nothing is enrolled or created here; only a known
         // identity reconnects (reconnectKnown).
         if (PhoneRelay.hasState(getApplication())) {
@@ -1453,7 +1452,8 @@ class PhoneConversation @JvmOverloads constructor(
         val held = drainLatest
         endDrain()
         if (held != null) {
-            // A fresh snapshot of where the connection is now; the visit history stays as hide() cleared it.
+            // A fresh snapshot of where the connection is now. The visit history stays: leaving during a drain kept it
+            // (only closeVisit clears it), so a quick return to the same chat shows this visit's earlier turns again.
             saved.getValue(profile.endpoint.url).reply = held.conversation.reply.take(32768)
             mutable.update { it.copy(connection = held) }
         }
@@ -1610,7 +1610,11 @@ class PhoneConversation @JvmOverloads constructor(
             editMetadata = { id, title, bookmark -> run { it.editMetadata(id, title, bookmark) } },
             retryMetadata = { id -> run { it.retryMetadata(id) } },
             abandonMetadata = { id -> run { it.abandonMetadata(id) } },
-            deleteConversations = { ids -> run { it.deleteConversations(ids) } },
+            // A committed batch the controller cannot take (the lease went to another owner) is never dropped silently:
+            // it counts as not sent for this profile, and nothing is sent.
+            deleteConversations = { ids ->
+                if (!run { it.deleteConversations(ids) }) relaySession.notSent(endpoint, ids.distinct().size)
+            },
             deleteAgain = { id -> run { it.deleteAgain(id) } },
             acknowledgeDeletesNotSent = { run { it.acknowledgeDeletesNotSent() } },
             searchRetained = { query -> run { it.searchRetained(query) } },

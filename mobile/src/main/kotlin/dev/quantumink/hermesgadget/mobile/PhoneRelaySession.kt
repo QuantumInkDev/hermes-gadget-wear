@@ -38,9 +38,12 @@ internal class PhoneRelaySession(
         if (holder.isInitialized()) controller.hide(previous?.session)
     }
 
-    /** The user saw (or moved past) the "weren't deleted" count. Never builds the controller just for this. */
-    @Synchronized fun acknowledgeDeletesNotSent() {
-        if (holder.isInitialized()) controller.acknowledgeDeletesNotSent()
+    /**
+     * Deletes of [endpoint]'s profile the controller never took ([perform] refused them: the lease was gone). They count
+     * as not sent for that profile, whoever holds the lease now; nothing is sent. Never builds the controller for this.
+     */
+    @Synchronized fun notSent(endpoint: String, count: Int) {
+        if (count > 0 && holder.isInitialized()) controller.noteDeletesNotSent(endpoint, count)
     }
 
     @Synchronized

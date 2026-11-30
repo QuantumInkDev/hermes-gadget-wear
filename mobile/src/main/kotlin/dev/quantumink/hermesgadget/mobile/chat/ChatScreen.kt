@@ -1,5 +1,6 @@
 package dev.quantumink.hermesgadget.mobile.chat
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -10,7 +11,6 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +39,7 @@ import dev.quantumink.hermesgadget.mobile.speakerName
 import dev.quantumink.hermesgadget.mobile.widgets.phoneSelectionLocked
 import dev.quantumink.hermesgadget.protocol.CatalogPage
 import dev.quantumink.hermesgadget.protocol.relay.session.ConversationItem
+import dev.quantumink.hermesgadget.protocol.relay.session.MetadataIntent
 
 /** Where the chat shell is. Conversations and the profile page sit under the chat: the connection stays up. */
 internal enum class ChatRoute { CHAT, CONVERSATIONS, PROFILE }
@@ -74,7 +75,7 @@ internal fun ChatScreen(
     chatBody: @Composable (Modifier) -> Unit
 ) {
     val owner = state.profile?.endpoint?.url
-    val deletes = pendingDeletes ?: remember { PendingDeletes(System::currentTimeMillis) }
+    val deletes = pendingDeletes ?: remember { PendingDeletes(SystemClock::elapsedRealtime) }
     val hidden by deletes.hidden.collectAsState()
     val undoHost = remember(owner) { SnackbarHostState() }
     // Titles of rows deleted on this visit, so a delete that comes back without its row can be named. Memory only.
@@ -92,6 +93,18 @@ internal fun ChatScreen(
                 relayActions.deleteConversations
             )
         }
+    }
+    // A failed delete's fix is a delete too: the same Undo window, and only its end sends it (a fresh delete with the
+    // refreshed revision, or the same request again).
+    val startDeleteAgain = { intent: MetadataIntent, fix: DeleteFix, title: String? ->
+        val id = intent.conversationId.value
+        if (title != null) knownTitles[id] = title
+        deletes.start(
+            listOf(id),
+            listOf(title),
+            undoWindowMsFor(context),
+            deleteAgainSend(fix, intent.requestId.value, relayActions.deleteAgain, relayActions.retryMetadata)
+        )
     }
     var route by rememberSaveable(owner) { mutableStateOf(ChatRoute.CHAT) }
     var sheet by remember(owner) { mutableStateOf(false) }
@@ -118,7 +131,11 @@ internal fun ChatScreen(
         }
     }
     val menu = ChatMenuState.of(state, handoffShown, handoffEnabled, if (setWalking != null) walking != null else null)
-    val banner = chatBanner(state, failedDeleteCount(state.relay.metadataIntents))
+    // A failed delete being deleted again is in its Undo window: not counted as failed meanwhile.
+    val banner = chatBanner(
+        state,
+        failedDeleteCount(state.relay.metadataIntents.filterNot { it.conversationId.value in hidden })
+    )
     val status = chatStatusLine(state)
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
@@ -170,7 +187,12 @@ internal fun ChatScreen(
                                 rename = { rename = true },
                                 connection = { sheet = true },
                                 hidden = hidden,
-                                delete = { selected -> startDelete(listOf(selected)) }
+                                delete = { selected ->
+                                    // Leaves the conversation first, back to Quick chat, then starts the Undo window.
+                                    // Undo only brings the row back; it never re-enters the conversation.
+                                    relayActions.leave()
+                                    startDelete(listOf(selected))
+                                }
                             )
                         }
                     )
@@ -191,7 +213,8 @@ internal fun ChatScreen(
                 back = { route = ChatRoute.CHAT },
                 openChat = { route = ChatRoute.CHAT },
                 newConversation = { newConversation = true },
-                startDelete = startDelete
+                startDelete = startDelete,
+                startDeleteAgain = startDeleteAgain
             )
             ChatRoute.PROFILE -> ProfilePage(
                 state,
@@ -212,7 +235,7 @@ internal fun ChatScreen(
             )
         }
         // The Undo bar outlives page changes; the Conversations page shows it in its own scaffold, above its button.
-        if (route != ChatRoute.CONVERSATIONS) SnackbarHost(undoHost, Modifier.align(Alignment.BottomCenter))
+        if (route != ChatRoute.CONVERSATIONS) UndoSnackbarHost(undoHost, Modifier.align(Alignment.BottomCenter))
     }
     UndoDeletesEffect(deletes, undoHost)
 

@@ -110,7 +110,8 @@ internal fun ChatMenuButton(
             )
         }
         if (selected != null) {
-            val allowed = metadataEditAllowed(selected, relay)
+            // Not while it is in its own delete Undo window (the chat's Delete leaves it first; this is the guard).
+            val allowed = metadataEditAllowed(selected, relay) && selected.id !in hidden
             DropdownMenuItem(
                 text = { Text("Rename") },
                 onClick = { close(); rename() },
@@ -121,7 +122,7 @@ internal fun ChatMenuButton(
                 onClick = { close(); relayActions.editMetadata(selected.id, null, !selected.bookmarked) },
                 enabled = allowed
             )
-            // Starts the same Undo window as the list. The controller leaves the conversation before it sends.
+            // Starts the same Undo window as the list, after leaving the conversation (ChatScreen).
             DeleteMenuItem(if (selected.id in hidden) DeleteBlock.UNAVAILABLE else selected.deleteBlock) {
                 close()
                 delete(selected)

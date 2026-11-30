@@ -127,22 +127,32 @@ class PhoneRelaySessionTest {
         assertTrue(records.none { it.endpointUrl == b.endpointUrl && it.enabled })
     }
 
-    @Test fun acknowledgingNeverBuildsTheControllerAndClearsTheCountOnce() {
+    @Test fun aBatchTheControllerNeverTookIsCountedForItsOwnProfileWithoutBuildingIt() {
         var built = 0
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-        val store = EncryptedRelayStore(File(temp.root, "ack"), { key })
+        val store = EncryptedRelayStore(File(temp.root, "not-sent"), { key })
         var controller: RelayController? = null
         val adapter = PhoneRelaySession({ listener ->
             built++
             RelayController(store, Immediate(), { 5_000_000_000L }, SecureRequestIdEntropy(), listener = listener)
                 .also { controller = it }
         }) { }
-        adapter.acknowledgeDeletesNotSent()
+        adapter.notSent(a.endpointUrl, 2)
         assertEquals(0, built)
         adapter.open(a.endpointUrl, 1)
         adapter.prepare(a.endpointUrl, 1, a)
-        adapter.acknowledgeDeletesNotSent()
         assertEquals(1, built)
+        adapter.hide()
+        adapter.open(b.endpointUrl, 2)
+        adapter.prepare(b.endpointUrl, 2, b)
+        // A's lease is gone: A's committed batch cannot reach the controller, and B's chat never shows A's count.
+        assertFalse(adapter.perform(a.endpointUrl, 1) { it.deleteConversations(listOf("never-sent")) })
+        adapter.notSent(a.endpointUrl, 2)
         assertEquals(0, controller!!.currentState.deletesNotSent)
+        adapter.hide()
+        adapter.open(a.endpointUrl, 3)
+        adapter.prepare(a.endpointUrl, 3, a)
+        assertEquals(2, controller.currentState.deletesNotSent)
+        assertEquals(1, built)
     }
 }

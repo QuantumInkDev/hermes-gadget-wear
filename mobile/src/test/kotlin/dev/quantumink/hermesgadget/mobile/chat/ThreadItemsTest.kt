@@ -79,4 +79,26 @@ class ThreadItemsTest {
         assertTrue(items.isEmpty())
         assertEquals(listOf(old), previousProfileTurns(listOf(old, turn("t1", "New", 2))))
     }
+
+    /** The server may store the text trimmed: the bubble still finds its line instead of staying "sent". */
+    @Test
+    fun completedTurnMatchesItsLineDespiteSurroundingWhitespace() {
+        val items = relayThread(
+            listOf(user("u", "Hello there", 20), agent("a", "Hi", 21)),
+            listOf(turn("t1", "  Hello there\n", 10, TurnStatus.FINISHED_COMPLETED))
+        )
+        assertTrue(outboxes(items).isEmpty())
+        assertTrue((items[0] as ThreadItem.Line).answered)
+        val stored = relayThread(
+            listOf(user("u", " Hello there ", 20)),
+            listOf(turn("t1", "Hello there", 10, TurnStatus.FINISHED_COMPLETED))
+        )
+        assertTrue(outboxes(stored).isEmpty())
+        // Different words inside still never match.
+        val other = relayThread(
+            listOf(user("u", "Hello  there", 20)),
+            listOf(turn("t1", "Hello there", 10, TurnStatus.FINISHED_COMPLETED))
+        )
+        assertEquals(1, outboxes(other).size)
+    }
 }

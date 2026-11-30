@@ -120,6 +120,22 @@ internal fun deleteFixShown(line: DeleteLine, intent: MetadataIntent, listed: Bo
     null -> null
 }
 
+/**
+ * What the end of a "Delete again" Undo window sends: a fresh delete of each row (refreshed revision, new request id),
+ * or the same request [requestId] again. Nothing is sent before the window ends; Undo sends nothing.
+ */
+internal fun deleteAgainSend(
+    fix: DeleteFix,
+    requestId: String,
+    deleteAgain: (String) -> Unit,
+    retrySame: (String) -> Unit
+): (List<String>) -> Unit = { ids ->
+    when (fix) {
+        DeleteFix.DELETE_AGAIN_FRESH -> ids.forEach(deleteAgain)
+        DeleteFix.DELETE_AGAIN_SAME -> retrySame(requestId)
+    }
+}
+
 /** Why Delete is greyed out for a row; null when it is offered. */
 internal fun deleteBlockText(block: DeleteBlock): String? = when (block) {
     DeleteBlock.REFRESH_FIRST -> "Refresh the list first"

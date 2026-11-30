@@ -129,7 +129,7 @@ internal fun ProfilePage(
 
             SectionHeading("Conversations")
             SettingsToggle("Saved conversations", on, tls) { relayActions.enable(it) }
-            PhoneCopiesControls(relay, relayActions)
+            if (phoneCopiesControlsShown(relay.enabled, relay.phase)) PhoneCopiesControls(relay, relayActions)
 
             SectionHeading("Voice")
             SettingsToggle(stringResource(R.string.walking_mode), walking, setWalking != null) {
@@ -177,6 +177,13 @@ internal fun ProfilePage(
         }
     }
 }
+
+/**
+ * Retention and the cache review show as on the old Relay page: while saved conversations are on, and not while access
+ * is removed or the profile-changed review is open.
+ */
+internal fun phoneCopiesControlsShown(enabled: Boolean, phase: RelayPhase): Boolean =
+    enabled && phase != RelayPhase.STOPPED && phase != RelayPhase.REVIEW_REQUIRED
 
 @Composable
 private fun SectionHeading(text: String) {
