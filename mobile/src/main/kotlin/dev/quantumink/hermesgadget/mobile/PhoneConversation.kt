@@ -88,7 +88,14 @@ data class PhoneConversationState(
     val playbackStop: PlaybackStop? = null,
     val playbackStopAtMs: Long = 0,
     /** Earlier stock Quick chat turns of this visit, oldest first. Memory only; cleared on hide, new session, profile change. */
-    val visitTurns: List<ConversationState> = emptyList()
+    val visitTurns: List<ConversationState> = emptyList(),
+    /**
+     * The stock message typed on this phone, until words from the server replace it (the server echoes only voice).
+     * Memory only; cleared on recording start, hide, new session and profile change. Never in [toString].
+     */
+    val typedEcho: String = "",
+    /** [typedEcho] belongs to a turn this phone is starting, not to the exchange held now. */
+    val typedEchoFresh: Boolean = false
 ) {
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
@@ -501,7 +508,19 @@ class PhoneConversation @JvmOverloads constructor(
                         }
                         saved.getValue(profile.endpoint.url).reply =
                             state.conversation.reply.take(32768)
-                        mutable.update { it.copy(connection = state) }
+                        mutable.update {
+                            val visit = QuickChatHistory.observe(
+                                QuickChatHistory.Visit(it.visitTurns, it.typedEcho, it.typedEchoFresh),
+                                it.connection.conversation,
+                                state.conversation
+                            )
+                            it.copy(
+                                connection = state,
+                                visitTurns = visit.turns,
+                                typedEcho = visit.typedEcho,
+                                typedEchoFresh = visit.echoFresh
+                            )
+                        }
                     }
                 }
             override fun effect(effect: ConversationEffect, generation: Long) =
@@ -959,7 +978,9 @@ class PhoneConversation @JvmOverloads constructor(
             it.copy(
                 sending = true,
                 error = "",
-                visitTurns = QuickChatHistory.archive(it.visitTurns, it.connection.conversation)
+                visitTurns = QuickChatHistory.archiveLive(it.visitTurns, it.connection.conversation, it.typedEcho),
+                typedEcho = text,
+                typedEchoFresh = true
             )
         }
         socket.text(text).whenComplete { accepted, failure ->
@@ -973,6 +994,8 @@ class PhoneConversation @JvmOverloads constructor(
                     mutable.update {
                         it.copy(
                             sending = false,
+                            typedEcho = if (accepted == true && failure == null) it.typedEcho else "",
+                            typedEchoFresh = it.typedEchoFresh && accepted == true && failure == null,
                             error = if (accepted == true &&
                                 failure == null
                             ) {
@@ -1030,7 +1053,9 @@ class PhoneConversation @JvmOverloads constructor(
             mutable.update {
                 it.copy(
                     error = "",
-                    visitTurns = QuickChatHistory.archive(it.visitTurns, it.connection.conversation)
+                    visitTurns = QuickChatHistory.archiveLive(it.visitTurns, it.connection.conversation, it.typedEcho),
+                    typedEcho = "",
+                    typedEchoFresh = false
                 )
             }
             connection?.startRecording()
@@ -1170,7 +1195,7 @@ class PhoneConversation @JvmOverloads constructor(
 
     @Synchronized fun cancel(newSession: Boolean = false) {
         connection?.cancel(newSession)
-        if (newSession) mutable.update { it.copy(visitTurns = emptyList()) }
+        if (newSession) mutable.update { it.copy(visitTurns = emptyList(), typedEcho = "", typedEchoFresh = false) }
     }
 
     @Synchronized fun stopPlayback() {
@@ -1240,6 +1265,8 @@ class PhoneConversation @JvmOverloads constructor(
             playbackStop = null,
             playbackStopAtMs = 0,
             visitTurns = emptyList(),
+            typedEcho = "",
+            typedEchoFresh = false,
             connection = ConnectionState(conversation = ConversationState(reply = reply))
         )
     }

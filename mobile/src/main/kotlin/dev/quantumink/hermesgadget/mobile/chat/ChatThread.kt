@@ -121,9 +121,14 @@ internal sealed interface ThreadRow {
  *
  * While the live turn still shows the previous reply, card or picture (`ConversationState.replyCarriedOver`), they are
  * not drawn a second time, and while the turn works a working bubble stands where its reply will be. Keys follow the
- * archive index, so the live exchange keeps its key when it is archived.
+ * archive index, so the live exchange keeps its key when it is archived. [typedEcho] is the message typed on this
+ * phone, drawn as the live "You" bubble until the server sends words of its own.
  */
-internal fun quickChatRows(visitTurns: List<ConversationState>, live: ConversationState): List<ThreadRow> {
+internal fun quickChatRows(
+    visitTurns: List<ConversationState>,
+    live: ConversationState,
+    typedEcho: String = ""
+): List<ThreadRow> {
     val rows = ArrayList<ThreadRow>()
     fun add(index: Int, turn: ConversationState, isLive: Boolean) {
         if (turn.transcript.isNotBlank()) rows.add(ThreadRow.Mine("q$index-you", turn.transcript))
@@ -136,7 +141,7 @@ internal fun quickChatRows(visitTurns: List<ConversationState>, live: Conversati
     }
     visitTurns.forEachIndexed { index, turn -> add(index, turn, false) }
     val last = visitTurns.lastOrNull()
-    val own = QuickChatHistory.ownContent(visitTurns, live)
+    val own = QuickChatHistory.ownContent(live).let { it.copy(transcript = it.transcript.ifBlank { typedEcho }) }
     if (last == null || !(QuickChatHistory.sameExchange(last, live) || QuickChatHistory.sameExchange(last, own))) {
         add(visitTurns.size, own, true)
     }

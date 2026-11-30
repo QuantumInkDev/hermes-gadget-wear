@@ -196,7 +196,7 @@ private fun ChatBody(
     val history = when {
         retained != null -> remember(retained) { phoneCopyRows(retained.messages) }
         saved -> remember(relay.transcript, relay.turns) { savedRows(relayThread(relay.transcript, relay.turns)) }
-        else -> remember(state.visitTurns, conversation) { quickChatRows(state.visitTurns, conversation) }
+        else -> remember(state.visitTurns, conversation, state.typedEcho) { quickChatRows(state.visitTurns, conversation, state.typedEcho) }
     }
     val rows = uniqueKeys(
         history +
@@ -362,7 +362,8 @@ private fun ThreadRowView(
             StructuredReply(reply, "line:" + row.line.id, true)
         }
         is ThreadRow.CopyReply -> BotBubble(speaker) {
-            SelectionContainer { Text(row.text) }
+            val reply = remember(row.key, row.text) { ConversationState(reply = row.text) }
+            StructuredReply(reply, "copy:" + row.key, true)
         }
         is ThreadRow.Approval -> ApprovalCard(row.prompt, row.canAnswer, answer)
         is ThreadRow.Pairing -> PairingCard(row.code, row.command, { copied ->

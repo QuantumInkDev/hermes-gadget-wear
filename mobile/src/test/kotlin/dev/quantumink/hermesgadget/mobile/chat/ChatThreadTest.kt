@@ -132,6 +132,15 @@ class ChatThreadTest {
         assertEquals(before, after)
     }
 
+    @Test fun typedMessageShowsAsYourBubbleBeforeAnyTranscript() {
+        val script = StockScript()
+        val working = script.send("Ada's question")
+        assertEquals("", working.transcript)
+        val rows = quickChatRows(emptyList(), working, "Ada's question")
+        assertEquals(listOf("Ada's question"), rows.filterIsInstance<ThreadRow.Mine>().map { it.text })
+        assertTrue(rows.last() is ThreadRow.Working)
+    }
+
     @Test fun emptyQuickChatHasNoRows() {
         assertTrue(quickChatRows(emptyList(), ConversationState()).isEmpty())
     }

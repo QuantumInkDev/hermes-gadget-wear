@@ -24,6 +24,12 @@ internal class StockScript {
         return state
     }
 
+    /** The server starts a turn the phone did not (a scheduled task, another device). */
+    fun serverTurn(): ConversationState {
+        receive("turn.start")
+        return state
+    }
+
     /** The server echoes your words, answers with [reply] and ends the turn. */
     fun answer(transcript: String, reply: String): ConversationState {
         receive("transcript", transcript)

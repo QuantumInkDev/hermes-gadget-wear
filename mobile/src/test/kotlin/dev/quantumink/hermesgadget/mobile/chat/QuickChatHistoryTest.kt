@@ -123,10 +123,91 @@ class QuickChatHistoryTest {
         assertEquals(listOf("OK", "OK"), history.map { it.reply })
     }
 
-    @Test fun carriedOverWithNothingArchivedBeforeIsKept() {
-        // Nothing earlier holds it, so dropping it would lose it.
-        val held = ConversationState(reply = "Kept from last time", replyCarriedOver = true)
-        assertEquals(listOf("Kept from last time"), QuickChatHistory.archive(emptyList(), held).map { it.reply })
+    @Test fun carriedOverContentIsAlwaysBlanked() {
+        // R12: the flag alone decides; the exchange it belongs to is archived when the turn starts.
+        val held = ConversationState(reply = "Earlier", replyCarriedOver = true, transcript = "Next?")
+        val own = QuickChatHistory.ownContent(held)
+        assertEquals("", own.reply)
+        assertFalse(own.replyCarriedOver)
+        assertEquals("Next?", own.transcript)
+    }
+
+    /** Applies a connection update the way the phone does, from the state before it. */
+    private fun observe(visit: QuickChatHistory.Visit, before: ConversationState, after: ConversationState) =
+        QuickChatHistory.observe(visit, before, after)
+
+    @Test fun serverStartedTurnArchivesTheExchangeItReplaces() {
+        val script = StockScript()
+        script.send("Q1")
+        var before = script.answer("Q1", "A1")
+        var visit = QuickChatHistory.Visit()
+        script.send("Q2")
+        // The phone archived Q1/A1 at send time; the live exchange is then Q2/A2.
+        visit = visit.copy(turns = QuickChatHistory.archive(emptyList(), before))
+        before = script.answer("Q2", "A2")
+        val after = script.serverTurn()
+        visit = observe(visit, before, after)
+        assertEquals(listOf("Q1", "Q2"), visit.turns.map { it.transcript })
+        assertEquals(listOf("A1", "A2"), visit.turns.map { it.reply })
+        // Later archives store the new turn's own content, not a blank carried over from A2.
+        val next = QuickChatHistory.archive(visit.turns, script.answer("Q3", "A3"))
+        assertEquals(listOf("A1", "A2", "A3"), next.map { it.reply })
+    }
+
+    @Test fun phoneStartedSendDoesNotArchiveTwice() {
+        val script = StockScript()
+        script.send("Q1")
+        val before = script.answer("Q1", "A1")
+        val archived = QuickChatHistory.archiveLive(emptyList(), before, "")
+        val visit = observe(QuickChatHistory.Visit(archived), before, script.send("Q2"))
+        assertEquals(1, visit.turns.size)
+    }
+
+    @Test fun hideMidFlightDoesNotDrawTheOldReplyUnderTheNewQuestion() {
+        val script = StockScript()
+        script.send("Q1")
+        script.answer("Q1", "A1")
+        val working = script.send("Q2")
+        assertTrue(working.replyCarriedOver)
+        // hide() cleared the visit; the live state still carries A1.
+        val rows = quickChatRows(emptyList(), working, "Q2")
+        assertTrue(rows.none { it is ThreadRow.QuickReply })
+        assertEquals(listOf("Q2"), rows.filterIsInstance<ThreadRow.Mine>().map { it.text })
+        assertTrue(rows.last() is ThreadRow.Working)
+    }
+
+    @Test fun typedEchoArchivedWithItsReply() {
+        val script = StockScript()
+        val typed = script.send("Ada's question")
+        val answered = script.answer("", "Here you go")
+        assertEquals("", answered.transcript)
+        val turns = QuickChatHistory.archiveLive(emptyList(), answered, "Ada's question")
+        assertEquals("Ada's question", turns.single().transcript)
+        assertEquals("Here you go", turns.single().reply)
+        assertEquals("", typed.transcript)
+    }
+
+    @Test fun voiceTranscriptReplacesTypedEcho() {
+        val script = StockScript()
+        script.send("typed words")
+        val working = script.state
+        val visit = QuickChatHistory.Visit(typedEcho = "typed words", echoFresh = true)
+        val heard = script.answer("spoken words", "OK")
+        val next = observe(visit, working, heard)
+        assertEquals("", next.typedEcho)
+        assertEquals("spoken words", quickChatRows(emptyList(), heard, next.typedEcho).filterIsInstance<ThreadRow.Mine>().single().text)
+    }
+
+    @Test fun freshEchoSurvivesItsTurnStartButAStaleOneDoesNot() {
+        val script = StockScript()
+        script.send("Q1")
+        val before = script.answer("", "A1")
+        val fresh = observe(QuickChatHistory.Visit(typedEcho = "Q2", echoFresh = true), before, script.send("Q2"))
+        assertEquals("Q2", fresh.typedEcho)
+        assertFalse(fresh.echoFresh)
+        script.answer("", "A2")
+        val stale = observe(fresh, script.state, script.serverTurn())
+        assertEquals("", stale.typedEcho)
     }
 
     @Test fun cancelledTurnWithNoWordsArchivesNothing() {
@@ -147,5 +228,7 @@ class QuickChatHistoryTest {
         val kept = PhoneConversationState(visitTurns = listOf(turn(1)))
         assertEquals("PhoneConversationState(content=redacted)", kept.toString())
         assertTrue(kept.copy(visitTurns = emptyList()).visitTurns.isEmpty())
+        assertEquals("PhoneConversationState(content=redacted)", PhoneConversationState(typedEcho = "Ada").toString())
+        assertEquals("", PhoneConversationState().typedEcho)
     }
 }
