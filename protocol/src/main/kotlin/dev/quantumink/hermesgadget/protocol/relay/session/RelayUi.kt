@@ -205,6 +205,11 @@ data class RelayUiState(
     val notice: RelayNotice = RelayNotice.NONE,
     /** Queued deletes that were dropped without ever being sent; the rows are back. Memory only. */
     val deletesNotSent: Int = 0,
+    /**
+     * Delete work remains: a delete is queued or one is in flight (an edit in flight is not delete work). A screen that
+     * is leaving keeps its connection only while this is true, so the deletes the user already committed can go out.
+     */
+    val deleteWorkPending: Boolean = false,
     /** In-memory changes exist that are not stored yet; sending is refused until the store recovers. */
     val unsaved: Boolean = false,
     /** Saved scope content still needs a confirmed eviction commit. */

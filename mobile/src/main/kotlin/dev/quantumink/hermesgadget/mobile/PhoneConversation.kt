@@ -19,8 +19,12 @@ import dev.quantumink.hermesgadget.client.ReplayRecorder
 import dev.quantumink.hermesgadget.client.WalkingPreferences
 import dev.quantumink.hermesgadget.client.WalkingReply
 import dev.quantumink.hermesgadget.client.WalkingSpeech
+import dev.quantumink.hermesgadget.mobile.chat.DELETE_GRACE_MS
+import dev.quantumink.hermesgadget.mobile.chat.DeleteDrain
 import dev.quantumink.hermesgadget.mobile.chat.PendingDeletes
 import dev.quantumink.hermesgadget.mobile.chat.QuickChatHistory
+import dev.quantumink.hermesgadget.mobile.chat.deletesCanFinish
+import dev.quantumink.hermesgadget.mobile.chat.drainOnLeave
 import dev.quantumink.hermesgadget.protocol.CatalogPage
 import dev.quantumink.hermesgadget.protocol.ClientSpeech
 import dev.quantumink.hermesgadget.protocol.ConnectionObserver
@@ -103,8 +107,9 @@ data class PhoneConversationState(
 
 /**
  * Leaving the chat (Profiles, the app going to the background, another profile) ends the delete Undo window early: its
- * batch goes to the controller through the send it was started with, under that lease, before [close] tears the relay
- * session and the socket down. A delete is still never sent before the user's Undo window ends.
+ * batch goes to the controller through the send it was started with, under that lease, before [close] runs (it tears the
+ * relay session and the socket down, or keeps only the socket while those deletes are sent). A delete is still never
+ * sent before the user's Undo window ends.
  */
 internal inline fun commitDeletesThenClose(pendingDeletes: PendingDeletes, close: () -> Unit) {
     pendingDeletes.commitNow()
@@ -145,6 +150,16 @@ class PhoneConversation @JvmOverloads constructor(
 
     /** The delete Undo window: memory only. A batch never outlives the visit it was started in ([hide] commits it). */
     internal val pendingDeletes = PendingDeletes(System::currentTimeMillis)
+
+    /**
+     * After [hide], while committed deletes are still being sent: only the socket and the Relay session stay, until the
+     * work is done or [DELETE_GRACE_MS] passed. Main thread, under this lock. [drainSerial] fences a previous drain's
+     * answer and timer; [drainSettled] is set once the controller answered after the leave's own commit.
+     */
+    private val deleteDrain = DeleteDrain(SystemClock::elapsedRealtime)
+    private var drainSerial = 0L
+    private var drainSettled = false
+    private var drainTimer: Runnable? = null
     private val mutable = MutableStateFlow(PhoneConversationState())
     val state = mutable.asStateFlow()
     private var epoch = 0L
@@ -234,7 +249,10 @@ class PhoneConversation @JvmOverloads constructor(
             }
             mutable.update { if (it.visible) it.copy(relay = ui) else it }
             // The session lock is held here: the microphone owner reacts on the main thread, never under it.
-            main.post { relayVoiceChanged(ui) }
+            main.post {
+                relayDrainChanged(ui)
+                relayVoiceChanged(ui)
+            }
         }.apply { setLeaseGuard { PhoneRelay.current(application, relayForeground) } }
     private var inboxPending: Pair<String, Boolean>? = null
     private var inboxInputResult: (
@@ -260,6 +278,8 @@ class PhoneConversation @JvmOverloads constructor(
         }
     }
     fun inboxAnswer(token: InboxInput, answer: PromptAnswer, done: (Boolean) -> Unit) {
+        // Only while the chat is shown: a socket kept open for deletes after leaving takes nothing new.
+        if (!state.value.visible) return
         relaySession.perform(state.value.profile?.endpoint?.url ?: return, relayForeground) {
             it.answerInboxInput(token, answer, done)
         }
@@ -271,9 +291,12 @@ class PhoneConversation @JvmOverloads constructor(
     }
 
     @Synchronized fun open(profile: EndpointProfile, page: CatalogPage? = null) {
+        // The same chat shown again while its deletes are still being sent carries on: no reconnect, nothing reset.
+        if (resumeDrain(profile, page)) return
         val previousEndpoint = mutable.value.profile?.endpoint?.url
-        // The old profile's Undo batch commits here, through its own send, before the switch.
-        hide()
+        // The old profile's Undo batch commits here, through its own send, before the switch. A drain of the old
+        // connection ends here too: whatever it had not sent is counted as not sent, as before.
+        closeNow()
         if (profile.endpoint.url !in saved && saved.size >= 32) saved.remove(saved.keys.first())
         val previous = saved.getOrPut(profile.endpoint.url) { Saved() }
         mutable.value = PhoneConversationState(
@@ -287,7 +310,8 @@ class PhoneConversation @JvmOverloads constructor(
             connection = ConnectionState(conversation = ConversationState(reply = previous.reply)),
             relayRequested = false
         )
-        relayForeground = PhoneRelay.foreground(getApplication()) { hide() }
+        // A withdrawn lease takes the controller's transport with it: nothing is left to drain, so it closes at once.
+        relayForeground = PhoneRelay.foreground(getApplication()) { closeNow() }
         relaySession.open(profile.endpoint.url, relayForeground)
         // The "weren't deleted" count is not kept per profile: another profile's chat never shows this one's.
         if (previousEndpoint != null && previousEndpoint != profile.endpoint.url) {
@@ -502,27 +526,32 @@ class PhoneConversation @JvmOverloads constructor(
         val observer = object : ConnectionObserver {
             override fun stateChanged(state: ConnectionState) =
                 synchronized(this@PhoneConversation) {
-                    if (active(version)) {
+                    val live = active(version)
+                    // Left with deletes still being sent: nothing reacts (audio already stopped), but the state is
+                    // kept, so the same chat shown again carries on from where this connection is.
+                    if (live || drainingSocket(version)) {
                         val previous = mutable.value.connection
-                        if (state.conversation.mode == ConversationMode.THINKING &&
+                        if (live && state.conversation.mode == ConversationMode.THINKING &&
                             previous.conversation.mode != ConversationMode.THINKING
                         ) {
                             clearWalking() // A new turn supersedes Replay and Tell me more.
                         }
-                        if ((
-                                clientAudio &&
-                                    state.conversation.reply != previous.conversation.reply
-                                ) ||
-                            (
-                                state.conversation.mode == ConversationMode.THINKING &&
-                                    previous.conversation.mode != ConversationMode.THINKING
-                                ) ||
-                            state.status in
-                            setOf(
-                                ConnectionStatus.OFFLINE,
-                                ConnectionStatus.RETRYING,
-                                ConnectionStatus.ERROR
-                            )
+                        if (live && (
+                                (
+                                    clientAudio &&
+                                        state.conversation.reply != previous.conversation.reply
+                                    ) ||
+                                    (
+                                        state.conversation.mode == ConversationMode.THINKING &&
+                                            previous.conversation.mode != ConversationMode.THINKING
+                                        ) ||
+                                    state.status in
+                                    setOf(
+                                        ConnectionStatus.OFFLINE,
+                                        ConnectionStatus.RETRYING,
+                                        ConnectionStatus.ERROR
+                                    )
+                                )
                         ) {
                             stopPlayback()
                         }
@@ -701,7 +730,8 @@ class PhoneConversation @JvmOverloads constructor(
         val relayHandoff = PhoneRelayChannelHandoff(
             this,
             { handler.post(it) },
-            { active(version) && relayForeground == foreground },
+            // While deletes drain the controller must still see the channel: a drop ends the drain instead of a retry.
+            { (active(version) || drainingSocket(version)) && relayForeground == foreground },
             { state, generation ->
                 relaySession.perform(profile.endpoint.url, foreground) {
                     it.onChannel(state, generation)
@@ -1094,7 +1124,7 @@ class PhoneConversation @JvmOverloads constructor(
         if (relayHold.cancel()) return
         endRecordingAttempt()
         capture?.stop()
-        connection?.cancelRecording()
+        if (mutable.value.visible) connection?.cancelRecording()
     }
 
     // -- Relay hold-to-talk (canonical voice): the microphone is here, everything else is the controller's ---------------
@@ -1214,6 +1244,7 @@ class PhoneConversation @JvmOverloads constructor(
     }
 
     @Synchronized fun cancel(newSession: Boolean = false) {
+        if (!mutable.value.visible) return // a socket kept open for deletes after leaving takes nothing new
         connection?.cancel(newSession)
         if (newSession) mutable.update { it.copy(visitTurns = emptyList(), typedEcho = "", typedEchoFresh = false) }
     }
@@ -1245,10 +1276,148 @@ class PhoneConversation @JvmOverloads constructor(
         if (mutable.value.visible) mutable.update { it.copy(error = value.take(256)) }
     }
 
-    /** Leaving ends the Undo window first: its deletes reach the controller before the session and socket close. */
-    @Synchronized fun hide() = commitDeletesThenClose(pendingDeletes) { closeVisit() }
+    /**
+     * Leaving the chat. The Undo window ends first: its deletes reach the controller before anything closes. Audio, the
+     * microphone and the stock chat stop now. While the controller still has delete work, only the socket and the Relay
+     * session stay ([drainDeletes]) and close by themselves; otherwise the visit closes at once, exactly as before.
+     */
+    @Synchronized fun hide() {
+        if (deleteDrain.draining) return // already left: the drain closes the socket by itself
+        val committed = pendingDeletes.batch.value != null
+        commitDeletesThenClose(pendingDeletes) { if (!drainDeletes(committed)) closeVisit() }
+    }
+
+    /** Every other ending (another profile, a reconnect, a withdrawn lease): commit, then close at once. */
+    @Synchronized private fun closeNow() = commitDeletesThenClose(pendingDeletes) { closeVisit() }
+
+    /**
+     * Starts a drain when deletes still need this connection: false when nothing does (the caller closes now). Its end
+     * is decided by [DeleteDrain] on the controller's views, and by a timer at [DELETE_GRACE_MS]; the close itself is
+     * [closeVisit], the same close as always.
+     */
+    private fun drainDeletes(committed: Boolean): Boolean {
+        val current = mutable.value
+        val endpoint = current.profile?.endpoint?.url ?: return false
+        val recording = relayHold.current != null || recordingRequested ||
+            current.connection.conversation.mode == ConversationMode.LISTENING
+        if (!current.visible ||
+            !drainOnLeave(committed, current.relay, connection?.relayTransport != null, recording)
+        ) {
+            return false
+        }
+        val drain = ++drainSerial
+        // Posted after the batch just committed, so the answer counts it. Relay speech ends: nothing may speak now.
+        val asked = relaySession.perform(endpoint, relayForeground) { controller ->
+            controller.voiceSpeaker(null)
+            controller.deleteWork { pending -> main.post { drainAnswered(drain, pending) } }
+        }
+        if (!asked) return false
+        leaveKeepingSocket()
+        deleteDrain.begin()
+        drainSettled = false
+        val timer = Runnable { drainTimedOut(drain) }
+        drainTimer = timer
+        main.postDelayed(timer, DELETE_GRACE_MS)
+        return true
+    }
+
+    /**
+     * [closeVisit] without its socket and Relay session. Hidden first, so every callback of the visit is fenced
+     * ([active] is false); then the microphone, playback and speech synthesis stop. The epoch stays: the same chat
+     * shown again carries on with this connection, and [closeVisit] invalidates everything when the drain ends.
+     */
+    private fun leaveKeepingSocket() {
+        mutable.update { it.copy(visible = false) }
+        inboxPending = null
+        inboxInputResult = null
+        recordingToken = null
+        recordingRequested = false
+        relayHold.drop()
+        recordingFeedback?.invalidate()
+        capture?.stop()
+        preparing?.cancel(true)
+        preparing = null
+        preparation.queue.clear()
+        stopPlayback()
+        speech?.close()
+        speech = null
+        replayRecorder.clear()
+        walkingReply = null
+        mutable.update {
+            it.copy(
+                sending = false,
+                speaking = false,
+                playbackLevel = 0f,
+                recordingStartedAt = null,
+                replayReady = false,
+                moreReady = false,
+                output = PlaybackOutput.UNKNOWN,
+                playbackStop = null,
+                playbackStopAtMs = 0
+            )
+        }
+    }
+
+    /** The controller answered after the leave's own commit: from now on each of its views may end the drain. */
+    @Synchronized private fun drainAnswered(drain: Long, pending: Boolean) {
+        if (drain != drainSerial || !deleteDrain.draining) return
+        drainSettled = true
+        drainProgress(pending && deletesCanFinish(relay.currentState))
+    }
+
+    /** A controller view while hidden. Views published before the leave's commit was counted are ignored. */
+    @Synchronized private fun relayDrainChanged(ui: RelayUiState) {
+        if (!drainSettled || ui.foregroundSession != relayForeground) return
+        drainProgress(deletesCanFinish(ui))
+    }
+
+    @Synchronized private fun drainTimedOut(drain: Long) {
+        if (drain == drainSerial) drainProgress(true)
+    }
+
+    private fun drainProgress(pending: Boolean) {
+        if (deleteDrain.shouldClose(pending)) closeVisit()
+    }
+
+    /** No drain waits any more: its timer and late answers are dropped. */
+    private fun endDrain() {
+        deleteDrain.cancel()
+        drainSettled = false
+        drainTimer?.let { main.removeCallbacks(it) }
+        drainTimer = null
+    }
+
+    /** True while [version]'s socket is kept open after [hide] for deletes: nothing of it is shown. */
+    private fun drainingSocket(version: Long): Boolean = epoch == version && deleteDrain.draining
+
+    /**
+     * The same profile's chat is shown again during a drain: the close is cancelled and the visit carries on as a
+     * normal visible session on the same socket, lease and Relay session. Nothing reconnects and nothing is reset.
+     */
+    private fun resumeDrain(profile: EndpointProfile, page: CatalogPage?): Boolean {
+        val current = mutable.value
+        val socket = connection
+        if (!deleteDrain.draining || current.visible || current.profile != profile ||
+            current.page?.key != page?.key || socket == null ||
+            !PhoneRelay.current(getApplication(), relayForeground)
+        ) {
+            return false
+        }
+        endDrain()
+        val ui = relay.currentState.takeIf { it.foregroundSession == relayForeground } ?: current.relay
+        mutable.value = current.copy(page = page, visible = true, mediaMuted = mediaMuted(), relay = ui)
+        // Relay speech was withdrawn on leaving; this socket negotiated Relay, so it returns as startConnection set it.
+        if (socket.relayTransport != null) {
+            relaySession.perform(profile.endpoint.url, relayForeground) {
+                it.voiceSpeaker(relaySpeaker(epoch)) { walking.enabled.value }
+            }
+        }
+        relayVoiceChanged(ui)
+        return true
+    }
 
     private fun closeVisit() {
+        endDrain()
         inboxPending = null
         inboxInputResult = null
         ++epoch // Invalidate observers before stopping adapters or closing the socket.
@@ -1335,8 +1504,10 @@ class PhoneConversation @JvmOverloads constructor(
     @Synchronized internal fun relayActions(): RelayActions {
         val endpoint = mutable.value.profile?.endpoint?.url ?: return RelayActions.NONE
         val foreground = relayForeground
-        fun run(action: (RelayController) -> Unit) =
-            relaySession.perform(endpoint, foreground, action)
+        // Only while the chat is shown: a socket kept open for deletes after leaving takes nothing new.
+        fun run(action: (RelayController) -> Unit) = synchronized(this) {
+            mutable.value.visible && relaySession.perform(endpoint, foreground, action)
+        }
         return RelayActions(
             enable = { on ->
                 synchronized(this) {
@@ -1402,7 +1573,9 @@ class PhoneConversation @JvmOverloads constructor(
 
     private fun active(version: Long): Boolean = epoch == version && mutable.value.visible
     override fun onCleared() {
-        hide()
+        // A drain under way (the app was closed right after leaving the chat) still closes by itself: work done, its
+        // grace, or another owner taking the lease. Anything else closes now.
+        synchronized(this) { if (!deleteDrain.draining) closeNow() }
         preparation.shutdownNow()
         relayPrepare.shutdownNow()
         super.onCleared()

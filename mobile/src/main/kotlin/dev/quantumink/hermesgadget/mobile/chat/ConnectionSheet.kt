@@ -116,7 +116,8 @@ internal fun ConnectionSheet(
                 ConnectionReportActions(state.connection.diagnostics, connectionReportShareAllowed(state))
                 Text(
                     "This phone only. Phone pairing is separate from the watch. " +
-                        "Audio and the phone connection stop when you leave this screen or lock the phone.",
+                        "Audio and the phone connection stop when you leave this screen or lock the phone " +
+                        "(the connection stays a few seconds longer while deletes finish).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

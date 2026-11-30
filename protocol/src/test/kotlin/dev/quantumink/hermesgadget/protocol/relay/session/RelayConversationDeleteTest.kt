@@ -451,6 +451,48 @@ class RelayConversationDeleteTest {
         assertEquals(0, f.ui.deletesNotSent)
     }
 
+    /** What a leaving screen waits for before it closes the connection (Task 9b). */
+    @Test fun deleteWorkPendingTracksQueueAndInFlight() {
+        val f = ready()
+        f.listAnd(row(1), row(2), row(3), row(4))
+        assertFalse(f.ui.deleteWorkPending)
+        f.controller.deleteConversations(listOf(id(1).value, id(2).value))
+        var asked: Boolean? = null
+        // Answered after every call posted before it, so it already counts the batch just asked for.
+        f.controller.deleteWork { asked = it }
+        assertNull(asked)
+        f.run()
+        assertEquals(true, asked)
+        // One delete in flight, one queued.
+        assertEquals(1, f.transport.open(delete).size)
+        assertTrue(f.ui.deleteWorkPending)
+        accept(f)
+        // The queue is empty; the last delete is in flight.
+        assertEquals(1, f.transport.open(delete).size)
+        assertTrue(f.ui.deleteWorkPending)
+        accept(f)
+        assertFalse(f.ui.deleteWorkPending)
+        f.controller.deleteWork { asked = it }
+        f.run()
+        assertEquals(false, asked)
+        // The batch's closing list read; an edit in flight is not delete work.
+        f.listAnd(row(3), row(4))
+        f.controller.editMetadata(id(3).value, "Renamed", null)
+        f.run()
+        val rename = f.transport.next("relay.conversation.update")
+        assertFalse(f.ui.deleteWorkPending)
+        f.transport.timeout(rename)
+        f.run()
+        // A lost answer ends the flight: nothing more is waited for; the intent stays unconfirmed.
+        f.controller.deleteConversations(listOf(id(4).value))
+        f.run()
+        assertEquals(1, f.transport.open(delete).size)
+        assertTrue(f.ui.deleteWorkPending)
+        f.disconnect()
+        assertFalse(f.ui.deleteWorkPending)
+        assertEquals("RelayUiState(CONNECTING, content=redacted)", f.ui.toString())
+    }
+
     @Test fun selectedThatCannotBeReleasedCountsAsNotSent() {
         val f = ready()
         f.listAnd(Dto.summary())

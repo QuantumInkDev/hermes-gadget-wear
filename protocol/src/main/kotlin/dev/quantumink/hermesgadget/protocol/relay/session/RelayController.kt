@@ -887,6 +887,20 @@ class RelayController(
         publish()
     }
 
+    /** [RelayUiState.deleteWorkPending]: a delete is queued, or the edit or delete in flight is a delete. */
+    private fun deleteWorkPending(): Boolean {
+        if (deleteQueue.isNotEmpty()) return true
+        val sending = metadataSending ?: return false
+        return baseSection().intents.any { it.delete && it.requestId == sending }
+    }
+
+    /**
+     * [done] runs on the controller thread after every call posted before this one, with
+     * [RelayUiState.deleteWorkPending] as it is then. A leaving screen asks right after committing its Undo batch: a view
+     * published before that batch was queued cannot tell it whether the connection is still needed.
+     */
+    fun deleteWork(done: (Boolean) -> Unit) = post { done(deleteWorkPending()) }
+
     /** Last retired outcome for this foreground only; it is not a pending operation or removal authority. */
     private var retiredMetadataOutcome: MetadataIntent? = null
     private var listing = false
@@ -6221,6 +6235,7 @@ class RelayController(
             scope != null && runtime?.delivery(scope)?.refreshOwed?.isNotEmpty() == true,
             notice = notice,
             deletesNotSent = deletesNotSent,
+            deleteWorkPending = deleteWorkPending(),
             unsaved = unsaved,
             contentEvictionPending = evictionPending(phase, scope),
             busy = attaching || listing,
