@@ -431,6 +431,55 @@ class RelayConversationDeleteTest {
         assertTrue(f.store.reread().section.intents.isEmpty())
     }
 
+    @Test fun hideMidBatchCountsUnsentDeletes() {
+        val f = ready()
+        f.listAnd(row(1), row(2), row(3))
+        assertEquals(0, f.ui.deletesNotSent)
+        f.controller.deleteConversations(listOf(id(1).value, id(2).value, id(3).value))
+        f.run()
+        assertEquals(1, f.transport.open(delete).size)
+        f.controller.hide()
+        f.run()
+        f.connect()
+        f.listAnd(row(1), row(2), row(3))
+        // One was in flight; the other two were never sent and are back in the list.
+        assertEquals(1, f.frames(delete).size)
+        assertEquals(2, f.ui.deletesNotSent)
+        assertTrue(ids(f).containsAll(listOf(id(2).value, id(3).value)))
+        f.controller.acknowledgeDeletesNotSent()
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+    }
+
+    @Test fun selectedThatCannotBeReleasedCountsAsNotSent() {
+        val f = ready()
+        f.listAnd(Dto.summary())
+        f.controller.select(Dto.conversation.value)
+        f.run()
+        f.attachTo(Dto.binding(1))
+        assertEquals(RelayPhase.SELECTED, f.ui.phase)
+        f.store.allowCommits = 0 // leaving cannot be written, so the selection stays
+        f.controller.deleteConversations(listOf(Dto.conversation.value))
+        f.run()
+        assertTrue(f.frames(delete).isEmpty())
+        assertEquals(1, f.ui.deletesNotSent)
+    }
+
+    @Test fun newBatchResetsDeletesNotSent() {
+        val f = ready()
+        f.listAnd(row(1), row(2), row(3))
+        f.controller.deleteConversations(listOf(id(1).value, id(2).value))
+        f.run()
+        f.controller.hide()
+        f.run()
+        f.connect()
+        f.listAnd(row(1), row(2), row(3))
+        assertEquals(1, f.ui.deletesNotSent)
+        f.controller.deleteConversations(listOf(id(3).value))
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
+    }
+
     @Test fun turnInProgressBlocksDelete() {
         val identity = ControllerFixture().identity
         val stored = Seeds.sentTurn(identity, record = Seeds.record(identity))

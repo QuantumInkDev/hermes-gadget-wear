@@ -203,6 +203,8 @@ data class RelayUiState(
     val tasksNeedInput: Int? = null,
     val refreshOwed: Boolean = false,
     val notice: RelayNotice = RelayNotice.NONE,
+    /** Queued deletes that were dropped without ever being sent; the rows are back. Memory only. */
+    val deletesNotSent: Int = 0,
     /** In-memory changes exist that are not stored yet; sending is refused until the store recovers. */
     val unsaved: Boolean = false,
     /** Saved scope content still needs a confirmed eviction commit. */

@@ -1343,6 +1343,7 @@ class PhoneConversation @JvmOverloads constructor(
             abandonMetadata = { id -> run { it.abandonMetadata(id) } },
             deleteConversations = { ids -> run { it.deleteConversations(ids) } },
             deleteAgain = { id -> run { it.deleteAgain(id) } },
+            acknowledgeDeletesNotSent = { run { it.acknowledgeDeletesNotSent() } },
             searchRetained = { query -> run { it.searchRetained(query) } },
             openRetained = { id -> run { it.openRetained(id) } },
             closeRetained = { run { it.closeRetained() } },

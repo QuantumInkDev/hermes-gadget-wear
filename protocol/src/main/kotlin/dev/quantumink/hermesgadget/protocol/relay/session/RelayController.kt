@@ -868,6 +868,25 @@ class RelayController(
     /** Deletes waiting for a free intent slot and for the single metadata flight; written and sent oldest first. */
     private val deleteQueue = ArrayDeque<QueuedDelete>()
 
+    /**
+     * Queued deletes dropped without ever being sent (the screen was hidden, a boundary was crossed, the queue could
+     * not be written, a selection could not be released). Memory only; survives [hide]; reset by a new delete batch or
+     * [acknowledgeDeletesNotSent].
+     */
+    private var deletesNotSent = 0
+
+    /** Empties the queue and counts every entry that was never sent, so the user is told. */
+    private fun dropDeletes() {
+        deletesNotSent += deleteQueue.size
+        deleteQueue.clear()
+    }
+
+    /** The user saw the "conversations weren't deleted" notice. */
+    fun acknowledgeDeletesNotSent() = post {
+        deletesNotSent = 0
+        publish()
+    }
+
     /** Last retired outcome for this foreground only; it is not a pending operation or removal authority. */
     private var retiredMetadataOutcome: MetadataIntent? = null
     private var listing = false
@@ -985,12 +1004,12 @@ class RelayController(
         if (this.foregroundSession != foregroundSession) {
             selectionReservation = null
             endSession(attachAgain = false)
-            deleteQueue.clear()
+            dropDeletes()
             this.foregroundSession = foregroundSession
         }
         if (this.identity != identity) {
             endSession(attachAgain = false)
-            deleteQueue.clear()
+            dropDeletes()
             this.identity = identity
             clock = null
             info = null
@@ -1088,7 +1107,7 @@ class RelayController(
         if (!commitSection(section.with(record))) return@post publish()
         if (!on) {
             endSession(attachAgain = false)
-            deleteQueue.clear()
+            dropDeletes()
             transcript.clear()
             conversations.clear()
             retained = emptyList()
@@ -1247,7 +1266,7 @@ class RelayController(
     fun hide(expectedSession: Long? = null) = post {
         if (expectedSession != null && foregroundSession != expectedSession) return@post
         endSession(attachAgain = false)
-        deleteQueue.clear()
+        dropDeletes()
         speaker = null
         transport = null
         channel = RelayChannelState.Closed
@@ -1572,6 +1591,7 @@ class RelayController(
 
     private fun queueDeletes(conversationIds: List<String>) {
         val owner = namespace() ?: return publish()
+        deletesNotSent = 0 // a new batch starts the count over
         val blockOf = deleteRules(phase())
         val wanted = LinkedHashMap<String, Long>()
         for (raw in conversationIds) {
@@ -1583,6 +1603,7 @@ class RelayController(
         val selected = record()?.selectedConversationId
         if (selected != null && selected.value in wanted && !leftBeforeDelete(selected)) {
             wanted.remove(selected.value) // the selection could not be released; that one is not deleted
+            deletesNotSent++
         }
         for ((raw, revision) in wanted) {
             val id = ConversationId.of(raw) ?: continue
@@ -1724,7 +1745,8 @@ class RelayController(
                 delete = true
             )
             if (!sendMetadata(intent)) {
-                deleteQueue.clear() // the refused write set its own notice; the rows come back
+                deletesNotSent++ // this one was taken off the queue and never sent
+                dropDeletes() // the refused write set its own notice; the rows come back
                 return
             }
         }
@@ -1732,7 +1754,7 @@ class RelayController(
 
     /** The queued deletes did not happen: their rows show again, with the reason. Nothing of them was sent. */
     private fun giveBackDeletes(why: RelayNotice) {
-        deleteQueue.clear()
+        dropDeletes()
         notice = why
     }
 
@@ -3395,7 +3417,7 @@ class RelayController(
 
     private fun stopScope() {
         endSession(attachAgain = false)
-        deleteQueue.clear()
+        dropDeletes()
         token = null
         transcript.clear()
         conversations.clear()
@@ -3514,7 +3536,7 @@ class RelayController(
 
     private fun requireReview() {
         transport?.invalidatePending()
-        deleteQueue.clear()
+        dropDeletes()
         voiceReviewRequired()
         listOperation++
         listCursor = null
@@ -6189,6 +6211,7 @@ class RelayController(
             refreshOwed =
             scope != null && runtime?.delivery(scope)?.refreshOwed?.isNotEmpty() == true,
             notice = notice,
+            deletesNotSent = deletesNotSent,
             unsaved = unsaved,
             contentEvictionPending = evictionPending(phase, scope),
             busy = attaching || listing,

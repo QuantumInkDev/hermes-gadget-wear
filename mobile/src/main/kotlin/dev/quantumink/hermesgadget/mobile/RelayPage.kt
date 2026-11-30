@@ -53,6 +53,8 @@ internal class RelayActions(
     val deleteConversations: (List<String>) -> Unit = {},
     /** After a stale answer: a new delete with the refreshed revision and a new request id. */
     val deleteAgain: (String) -> Unit = {},
+    /** The user saw that some queued deletes were never sent. */
+    val acknowledgeDeletesNotSent: () -> Unit = {},
     val searchRetained: (String) -> Unit = {},
     val openRetained: (String) -> Unit = {},
     val closeRetained: () -> Unit = {},
