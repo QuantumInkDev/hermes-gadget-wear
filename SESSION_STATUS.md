@@ -36,10 +36,25 @@ Updated 2026-11-30. Keep this file short: current state, next step, blockers. Hi
 - Next: Quantum's device test on the S25. In particular: delete, Undo and rotate; leave right after a multi-delete;
   replies and status in a saved conversation; and the reason shown when playback stops. Still owed:
   `relay/delivery` push (only when told).
-- Known, deferred (see the review ledger lines carried into the release notes):
-  - A held card or picture can repeat for one turn.
-  - `reattach` can still mark an in-flight delete "not confirmed".
-  - Thread scroll state is not saved across rotation.
+- Uploaded to Play internal testing on 11/30 at 2:10 am (phone track; the watch keeps its own Wear track).
+- Follow-ups. These were deferred by the reviews and are not blockers:
+  - **Deletes:**
+    - A `reattach` (`relay.info` re-read) still ends an in-flight delete as "not confirmed".
+    - `expected_revision` is taken when the delete commits, not when the user taps.
+    - A same-id "Delete again" does nothing if another edit is in flight.
+    - The failed-delete banner can count one conversation twice.
+  - **Thread:**
+    - `replyCarriedOver` can't tell a stale card or picture from stale text, so a held card or picture can repeat
+      for one turn.
+    - `typedEchoFresh` stays set after the very first typed send, which can show a stale "You" bubble on a
+      server-started turn.
+    - Scroll state isn't saved across rotation, and one `ChatThread` serves every mode.
+    - "New reply ↓" also fires on changes that aren't replies.
+    - The stock approval card shows inside saved and phone-copy threads.
+    - `state.error` shows twice in saved mode.
+  - **Code size:** `ConversationsPage.kt` (~980 lines) and `ChatThread.kt` (~450 lines) are worth splitting.
+  - **Device tests:** run the full device suite on an API 34+ emulator with Wear services. On Android 10, 18
+    environmental failures hide real results.
 
 ## 2026-11-27: phone 0.2.7-beta (20011), Relay hold-to-talk (plan V5) — NOT released
 
