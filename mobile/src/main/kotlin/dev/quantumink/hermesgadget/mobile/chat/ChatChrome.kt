@@ -34,9 +34,14 @@ internal data class ChatBanner(val kind: BannerKind, val text: String, val actio
 
 private const val WSS_REQUIRED = "Phone conversations require a wss endpoint."
 
+/**
+ * [failedDeletes] counts this profile's delete intents that did not go through ([failedDeleteCount]). One is only a
+ * line under its row; two or more, or any queued delete that was never sent, also take the banner.
+ */
 internal fun chatBanner(state: PhoneConversationState, failedDeletes: Int = 0): ChatBanner? {
     val relay = state.relay
     val connection = state.connection
+    val undeleted = failedDeletes + relay.deletesNotSent
     val offline = connection.status == ConnectionStatus.OFFLINE || connection.status == ConnectionStatus.ERROR
     // Without a profile there is no endpoint to judge, so only a known cleartext endpoint blocks Connect.
     val tls = state.profile?.endpoint?.isTls ?: true
@@ -71,8 +76,11 @@ internal fun chatBanner(state: PhoneConversationState, failedDeletes: Int = 0): 
             "This conversation view still needs a refresh.",
             BannerAction.REFRESH
         )
-        failedDeletes >= 2 ->
-            ChatBanner(BannerKind.DELETE_FAILED, "$failedDeletes conversations weren't deleted", BannerAction.SHOW)
+        failedDeletes >= 2 || relay.deletesNotSent >= 1 -> ChatBanner(
+            BannerKind.DELETE_FAILED,
+            if (undeleted == 1) "1 conversation wasn't deleted" else "$undeleted conversations weren't deleted",
+            BannerAction.SHOW
+        )
         else -> listOf(
             relayNoticeText(relay.notice),
             state.error,

@@ -121,6 +121,20 @@ class ChatChromeTest {
     }
 
     @Test
+    fun oneDeleteNeverSentIsABanner() {
+        val banner = chatBanner(state(relay = RelayUiState(phase = RelayPhase.READY, deletesNotSent = 1)))!!
+        assertEquals(BannerKind.DELETE_FAILED, banner.kind)
+        assertEquals("1 conversation wasn't deleted", banner.text)
+        assertEquals(BannerAction.SHOW, banner.action)
+    }
+
+    @Test
+    fun failedAndNeverSentDeletesAddUp() {
+        val relay = RelayUiState(phase = RelayPhase.READY, deletesNotSent = 2)
+        assertEquals("3 conversations weren't deleted", chatBanner(state(relay = relay), failedDeletes = 1)!!.text)
+    }
+
+    @Test
     fun speakingBeatsTitle() {
         val relay = RelayUiState(
             phase = RelayPhase.SELECTED,

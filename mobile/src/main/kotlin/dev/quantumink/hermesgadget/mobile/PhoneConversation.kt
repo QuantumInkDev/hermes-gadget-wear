@@ -19,6 +19,7 @@ import dev.quantumink.hermesgadget.client.ReplayRecorder
 import dev.quantumink.hermesgadget.client.WalkingPreferences
 import dev.quantumink.hermesgadget.client.WalkingReply
 import dev.quantumink.hermesgadget.client.WalkingSpeech
+import dev.quantumink.hermesgadget.mobile.chat.PendingDeletes
 import dev.quantumink.hermesgadget.mobile.chat.QuickChatHistory
 import dev.quantumink.hermesgadget.protocol.CatalogPage
 import dev.quantumink.hermesgadget.protocol.ClientSpeech
@@ -100,6 +101,16 @@ data class PhoneConversationState(
     override fun toString(): String = "PhoneConversationState(content=redacted)"
 }
 
+/**
+ * Leaving the chat (Profiles, the app going to the background, another profile) ends the delete Undo window early: its
+ * batch goes to the controller through the send it was started with, under that lease, before [close] tears the relay
+ * session and the socket down. A delete is still never sent before the user's Undo window ends.
+ */
+internal inline fun commitDeletesThenClose(pendingDeletes: PendingDeletes, close: () -> Unit) {
+    pendingDeletes.commitNow()
+    close()
+}
+
 /** A foreground phone client with its own socket and identities, independent of RelayService. */
 class PhoneConversation @JvmOverloads constructor(
     application: Application,
@@ -131,6 +142,9 @@ class PhoneConversation @JvmOverloads constructor(
         val relay: RelayDraft = RelayDraft()
     )
     private val saved = LinkedHashMap<String, Saved>()
+
+    /** The delete Undo window: memory only. A batch never outlives the visit it was started in ([hide] commits it). */
+    internal val pendingDeletes = PendingDeletes(System::currentTimeMillis)
     private val mutable = MutableStateFlow(PhoneConversationState())
     val state = mutable.asStateFlow()
     private var epoch = 0L
@@ -257,6 +271,8 @@ class PhoneConversation @JvmOverloads constructor(
     }
 
     @Synchronized fun open(profile: EndpointProfile, page: CatalogPage? = null) {
+        val previousEndpoint = mutable.value.profile?.endpoint?.url
+        // The old profile's Undo batch commits here, through its own send, before the switch.
         hide()
         if (profile.endpoint.url !in saved && saved.size >= 32) saved.remove(saved.keys.first())
         val previous = saved.getOrPut(profile.endpoint.url) { Saved() }
@@ -273,6 +289,10 @@ class PhoneConversation @JvmOverloads constructor(
         )
         relayForeground = PhoneRelay.foreground(getApplication()) { hide() }
         relaySession.open(profile.endpoint.url, relayForeground)
+        // The "weren't deleted" count is not kept per profile: another profile's chat never shows this one's.
+        if (previousEndpoint != null && previousEndpoint != profile.endpoint.url) {
+            relaySession.acknowledgeDeletesNotSent()
+        }
         // An enrolled phone shows its saved Relay setting right away. Nothing is enrolled or created here; only a known
         // identity reconnects (reconnectKnown).
         if (PhoneRelay.hasState(getApplication())) {
@@ -1225,7 +1245,10 @@ class PhoneConversation @JvmOverloads constructor(
         if (mutable.value.visible) mutable.update { it.copy(error = value.take(256)) }
     }
 
-    @Synchronized fun hide() {
+    /** Leaving ends the Undo window first: its deletes reach the controller before the session and socket close. */
+    @Synchronized fun hide() = commitDeletesThenClose(pendingDeletes) { closeVisit() }
+
+    private fun closeVisit() {
         inboxPending = null
         inboxInputResult = null
         ++epoch // Invalidate observers before stopping adapters or closing the socket.

@@ -17,7 +17,9 @@ internal fun deletedText(titles: List<String?>): String =
  * controller's list filter owns them and a failed delete can show its error. Nothing is persisted.
  */
 internal class PendingDeletes(private val clock: () -> Long) {
-    data class Batch(val ids: List<String>, val titles: List<String?>, val deadlineMs: Long)
+    data class Batch(val ids: List<String>, val titles: List<String?>, val deadlineMs: Long) {
+        override fun toString(): String = "Batch(${ids.size}, redacted)"
+    }
 
     private class Active(val batch: Batch, val send: (List<String>) -> Unit)
 

@@ -126,4 +126,23 @@ class PhoneRelaySessionTest {
         assertTrue(records.single { it.endpointUrl == a.endpointUrl }.enabled)
         assertTrue(records.none { it.endpointUrl == b.endpointUrl && it.enabled })
     }
+
+    @Test fun acknowledgingNeverBuildsTheControllerAndClearsTheCountOnce() {
+        var built = 0
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = EncryptedRelayStore(File(temp.root, "ack"), { key })
+        var controller: RelayController? = null
+        val adapter = PhoneRelaySession({ listener ->
+            built++
+            RelayController(store, Immediate(), { 5_000_000_000L }, SecureRequestIdEntropy(), listener = listener)
+                .also { controller = it }
+        }) { }
+        adapter.acknowledgeDeletesNotSent()
+        assertEquals(0, built)
+        adapter.open(a.endpointUrl, 1)
+        adapter.prepare(a.endpointUrl, 1, a)
+        adapter.acknowledgeDeletesNotSent()
+        assertEquals(1, built)
+        assertEquals(0, controller!!.currentState.deletesNotSent)
+    }
 }

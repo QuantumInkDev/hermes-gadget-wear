@@ -55,6 +55,7 @@ import dev.quantumink.hermesgadget.mobile.chat.LoadingLine
 import dev.quantumink.hermesgadget.mobile.chat.MyBubble
 import dev.quantumink.hermesgadget.mobile.chat.OutboxStatus
 import dev.quantumink.hermesgadget.mobile.chat.PairingCard
+import dev.quantumink.hermesgadget.mobile.chat.PendingDeletes
 import dev.quantumink.hermesgadget.mobile.chat.TaskChip
 import dev.quantumink.hermesgadget.mobile.chat.ThreadRow
 import dev.quantumink.hermesgadget.mobile.chat.phoneCopyRows
@@ -106,7 +107,8 @@ internal fun ConversationPage(
         if (walking) WalkingActions(model::replay, model::tellMore) else null,
         { on -> runCatching { walkingPreferences.set(on) } },
         handoff,
-        openSpeechSettings
+        openSpeechSettings,
+        model.pendingDeletes
     )
 }
 
@@ -130,7 +132,8 @@ internal fun ConversationContent(
     walking: WalkingActions? = null,
     setWalking: ((Boolean) -> Unit)? = null,
     handoff: ((HandoffSource, String) -> Unit)? = null,
-    openSpeechSettings: () -> Unit = {}
+    openSpeechSettings: () -> Unit = {},
+    pendingDeletes: PendingDeletes? = null
 ) {
     ChatScreen(
         state,
@@ -143,7 +146,8 @@ internal fun ConversationContent(
         walking,
         setWalking,
         handoff,
-        openSpeechSettings
+        openSpeechSettings,
+        pendingDeletes
     ) { bodyModifier ->
         ChatBody(
             state, page, connect, record, draft, send, finish, cancelRecording, stopVoice, cancelTurn,

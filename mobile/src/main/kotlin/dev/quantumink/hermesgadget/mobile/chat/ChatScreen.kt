@@ -4,46 +4,41 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.quantumink.hermesgadget.mobile.AgentHandoff
 import dev.quantumink.hermesgadget.mobile.HandoffMessage
 import dev.quantumink.hermesgadget.mobile.HandoffPicker
 import dev.quantumink.hermesgadget.mobile.HandoffSource
 import dev.quantumink.hermesgadget.mobile.PhoneConversationState
-import dev.quantumink.hermesgadget.mobile.R
 import dev.quantumink.hermesgadget.mobile.RelayActions
 import dev.quantumink.hermesgadget.mobile.RelayReview
-import dev.quantumink.hermesgadget.mobile.RelaySection
 import dev.quantumink.hermesgadget.mobile.WalkingActions
 import dev.quantumink.hermesgadget.mobile.speakerName
 import dev.quantumink.hermesgadget.mobile.widgets.phoneSelectionLocked
 import dev.quantumink.hermesgadget.protocol.CatalogPage
+import dev.quantumink.hermesgadget.protocol.relay.session.ConversationItem
 
 /** Where the chat shell is. Conversations and the profile page sit under the chat: the connection stays up. */
 internal enum class ChatRoute { CHAT, CONVERSATIONS, PROFILE }
@@ -74,9 +69,30 @@ internal fun ChatScreen(
     setWalking: ((Boolean) -> Unit)?,
     handoff: ((HandoffSource, String) -> Unit)?,
     openSpeechSettings: () -> Unit,
+    /** The model's Undo window; previews and tests without a model get one that lives with this screen. */
+    pendingDeletes: PendingDeletes? = null,
     chatBody: @Composable (Modifier) -> Unit
 ) {
     val owner = state.profile?.endpoint?.url
+    val deletes = pendingDeletes ?: remember { PendingDeletes(System::currentTimeMillis) }
+    val hidden by deletes.hidden.collectAsState()
+    val undoHost = remember(owner) { SnackbarHostState() }
+    // Titles of rows deleted on this visit, so a delete that comes back without its row can be named. Memory only.
+    val knownTitles = remember(owner) { mutableStateMapOf<String, String?>() }
+    val context = LocalContext.current
+    // Every delete starts here: the rows hide at once and nothing is sent until the Undo window ends.
+    val startDelete = { items: List<ConversationItem> ->
+        if (items.isNotEmpty()) {
+            if (knownTitles.size > 64) knownTitles.clear()
+            items.forEach { knownTitles[it.id] = it.title }
+            deletes.start(
+                items.map { it.id },
+                items.map { it.title },
+                undoWindowMsFor(context),
+                relayActions.deleteConversations
+            )
+        }
+    }
     var route by rememberSaveable(owner) { mutableStateOf(ChatRoute.CHAT) }
     var sheet by remember(owner) { mutableStateOf(false) }
     var menuOpen by remember(owner) { mutableStateOf(false) }
@@ -102,7 +118,7 @@ internal fun ChatScreen(
         }
     }
     val menu = ChatMenuState.of(state, handoffShown, handoffEnabled, if (setWalking != null) walking != null else null)
-    val banner = chatBanner(state)
+    val banner = chatBanner(state, failedDeleteCount(state.relay.metadataIntents))
     val status = chatStatusLine(state)
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
@@ -117,8 +133,10 @@ internal fun ChatScreen(
                 state.relay.selected?.id?.let(relayActions.select)
                 Unit
             }
-            // Task 9 opens the failed deletes from here.
-            BannerAction.SHOW -> Unit
+            BannerAction.SHOW -> {
+                route = ChatRoute.CONVERSATIONS
+                relayActions.acknowledgeDeletesNotSent()
+            }
         }
     }
 
@@ -150,7 +168,9 @@ internal fun ChatScreen(
                                 newConversation = { newConversation = true },
                                 handoff = startHandoff,
                                 rename = { rename = true },
-                                connection = { sheet = true }
+                                connection = { sheet = true },
+                                hidden = hidden,
+                                delete = { selected -> startDelete(listOf(selected)) }
                             )
                         }
                     )
@@ -163,8 +183,15 @@ internal fun ChatScreen(
             ChatRoute.CONVERSATIONS -> ConversationsPage(
                 state,
                 relayActions,
+                deletes,
+                undoHost,
                 speakerName(state.profile?.label, page?.profile?.name),
-                back = { route = ChatRoute.CHAT }
+                knownTitles,
+                canStartConversation = menu.canStartConversation,
+                back = { route = ChatRoute.CHAT },
+                openChat = { route = ChatRoute.CHAT },
+                newConversation = { newConversation = true },
+                startDelete = startDelete
             )
             ChatRoute.PROFILE -> ProfilePage(
                 state,
@@ -184,7 +211,10 @@ internal fun ChatScreen(
                 modifier = Modifier.fillMaxSize()
             )
         }
+        // The Undo bar outlives page changes; the Conversations page shows it in its own scaffold, above its button.
+        if (route != ChatRoute.CONVERSATIONS) SnackbarHost(undoHost, Modifier.align(Alignment.BottomCenter))
     }
+    UndoDeletesEffect(deletes, undoHost)
 
     if (sheet) ConnectionSheet(state, actions.connect) { sheet = false }
     if (newConversation) NewConversationDialog(relayActions.create) { newConversation = false }
@@ -226,34 +256,6 @@ internal fun ChatScreen(
         HandoffPicker(messages, phoneSelectionLocked(state), { handoffSnapshot = null }) { chosen ->
             handoffSnapshot = null
             handoff?.invoke(source, AgentHandoff.text(source.label, messages, chosen))
-        }
-    }
-}
-
-/** Until the saved-conversations list moves here, this page holds today's Relay section. */
-@Composable
-private fun ConversationsPage(
-    state: PhoneConversationState,
-    relayActions: RelayActions,
-    speaker: String,
-    back: () -> Unit
-) {
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(back) { Icon(painterResource(R.drawable.ic_back), "Back to chat") }
-            Text(
-                "Conversations",
-                Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium
-            )
-        }
-        Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (state.profile?.endpoint?.isTls == true) {
-                RelaySection(state.relay, state.relayRequested, relayActions, speaker = speaker)
-            }
         }
     }
 }

@@ -31,6 +31,8 @@ import dev.quantumink.hermesgadget.mobile.RelayActions
 import dev.quantumink.hermesgadget.mobile.metadataEditAllowed
 import dev.quantumink.hermesgadget.protocol.ConnectionStatus
 import dev.quantumink.hermesgadget.protocol.ConversationMode
+import dev.quantumink.hermesgadget.protocol.relay.session.ConversationItem
+import dev.quantumink.hermesgadget.protocol.relay.session.DeleteBlock
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayPhase
 
 /** What the menu can do right now; the screen decides, the menu only shows it. */
@@ -74,7 +76,10 @@ internal fun ChatMenuButton(
     newConversation: () -> Unit,
     handoff: () -> Unit,
     rename: () -> Unit,
-    connection: () -> Unit
+    connection: () -> Unit,
+    /** Ids in the Undo window: already being deleted. */
+    hidden: Set<String> = emptySet(),
+    delete: (ConversationItem) -> Unit = {}
 ) {
     val relay = state.relay
     val selected = relay.selected
@@ -116,7 +121,11 @@ internal fun ChatMenuButton(
                 onClick = { close(); relayActions.editMetadata(selected.id, null, !selected.bookmarked) },
                 enabled = allowed
             )
-            // Delete arrives with the Conversations page; it stays hidden until then.
+            // Starts the same Undo window as the list. The controller leaves the conversation before it sends.
+            DeleteMenuItem(if (selected.id in hidden) DeleteBlock.UNAVAILABLE else selected.deleteBlock) {
+                close()
+                delete(selected)
+            }
         }
         DropdownMenuItem(
             text = { Text("Clear finished") },

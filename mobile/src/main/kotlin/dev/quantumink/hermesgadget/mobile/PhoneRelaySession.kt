@@ -38,6 +38,11 @@ internal class PhoneRelaySession(
         if (holder.isInitialized()) controller.hide(previous?.session)
     }
 
+    /** The user saw (or moved past) the "weren't deleted" count. Never builds the controller just for this. */
+    @Synchronized fun acknowledgeDeletesNotSent() {
+        if (holder.isInitialized()) controller.acknowledgeDeletesNotSent()
+    }
+
     @Synchronized
     fun enable(on: Boolean, endpoint: String? = lease?.endpoint, session: Long? = lease?.session) {
         if (!live()) return
