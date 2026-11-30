@@ -86,9 +86,25 @@ The phone has four tabs: **Profiles**, **Inbox**, **Watch** and **Settings**.
 All your profiles, grouped by box. Tap a box header to fold it. Search finds profiles and
 boxes by name. A box that's offline keeps its cached pictures.
 
-Tap a profile for **Talk/Chat**: the same conversation on the phone, with its own pairing.
+Tap a profile to open its chat. The chat fills the screen:
+
+- **Top bar:** the bot's picture and name. The line under the name shows the open conversation,
+  or what's happening ("Listening…", "Working…", "Speaking…", "Needs your OK", "Offline").
+  - Tap the picture or name for the bot's **profile page**: saved conversations on or off,
+    phone copies, walking mode, speech providers, connection and health, wake a box, start over.
+  - The list icon opens **Conversations**.
+  - **⋮** holds New conversation, Hand off, Walking mode, Rename, Bookmark, Delete, Clear
+    finished, Leave conversation, Start over and Connection & health.
+- **The thread:** your messages on the right, the bot's replies on the left with their cards.
+  Under each of your messages in a saved conversation, a short status says what happened to
+  it ("Sending…", "Working…", "Answered", "Not confirmed · Check · Send again").
+- **The message box:** type, or hold the mic to talk. Slide left to cancel. While the bot
+  speaks, a strip above the box shows **Stop voice**. If playback stops by itself, the strip
+  says why (another app took the audio, headphones disconnected, the phone couldn't keep up).
+- **One banner** under the top bar shows the most important problem, with one button.
+
 **Connect this phone** pairs it the first time. Hold to talk, type, **Stop voice**,
-**Cancel turn** and **New session** all work as on the watch.
+**Cancel turn** and **Start over** all work as on the watch.
 
 ### Arrange profiles
 
@@ -114,8 +130,9 @@ to the watch.
 
 ### Connection health
 
-In Talk/Chat, **Connection health** shows each step of the connection (network, TLS, pairing,
-request) and where it stopped. **Share report** produces a report you can attach to a bug. It
+In a chat, tap **⋮ → Connection & health** (or the "Offline" line under the bot's name). The
+sheet shows the connection's status, **Reconnect**, and under **Details** each step of the
+connection (network, TLS, pairing, request) and where it stopped. **Share report** produces a report you can attach to a bug. It
 leaves out keys, messages, pictures and private addresses.
 
 ## Conversations, inbox and handoff (Relay)
@@ -125,8 +142,21 @@ leaves out keys, messages, pictures and private addresses.
 Conversations are saved on the box, the real Hermes session, not a copy on your phone. Start
 on the watch, then use **Continue exact conversation** on the phone, or the other way round.
 Conversations can be renamed, bookmarked, searched and deleted. The phone keeps an encrypted
-text copy for 90 days so search works offline. Deleting on the phone removes that copy; it
-doesn't delete the conversation on the box unless you choose that.
+text copy for 90 days so search works offline.
+
+On the phone, the **Conversations** page lists Quick chat first, then bookmarked and recent
+conversations. To clear them:
+
+- Swipe a row left, or use its **⋮ → Delete**.
+- Long-press a row to select several, then tap **Delete**.
+
+Deleting is permanent: it removes the conversation from the bot's history on every device.
+A bar shows "Deleted 3 · Undo" for 5 seconds (longer if your accessibility timeout is longer),
+and nothing is deleted until it goes away. If a delete doesn't go through, the conversation
+comes back with the reason.
+
+Saved conversations are on by default for profiles added after version 0.2.8. Profiles you
+already had keep their setting.
 
 ### Inbox
 

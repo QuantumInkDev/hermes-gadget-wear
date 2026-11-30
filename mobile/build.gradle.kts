@@ -23,8 +23,8 @@ android {
         applicationId = "dev.quantumink.hermesgadget"
         minSdk = 29
         targetSdk = 37
-        versionCode = 20011
-        versionName = "0.2.7-beta"
+        versionCode = 20012
+        versionName = "0.2.8-beta"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

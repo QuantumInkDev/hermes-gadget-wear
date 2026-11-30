@@ -1,6 +1,45 @@
 # Session status
 
-Updated 2026-11-27 (12:30 pm). Keep this file short: current state, next step, blockers. History lives in git.
+Updated 2026-11-30. Keep this file short: current state, next step, blockers. History lives in git.
+
+## 2026-11-30: phone 0.2.8-beta (20012), chat-first redesign
+
+- Built from spec `docs/superpowers/specs/2026-11-29-phone-chat-first-design.md` and plan
+  `docs/superpowers/plans/2026-11-29-phone-chat-first.md`. Each task had its own review, then a whole-branch review
+  and one fix wave.
+- What changed:
+  - The chat fills the screen: top bar, a single banner, and one bubble thread for Quick chat and saved
+    conversations.
+  - Quick chat keeps this visit's turns (memory only) and shows typed text immediately.
+  - Outbox bubbles carry a status: Sending, Working, Answered, Not confirmed.
+  - Approval card, a Speaking strip with Stop, and the reason playback stopped.
+  - The ⋮ menu, the profile page and the connection sheet replace the old long page.
+  - Conversations page with search and filters. Delete is permanent, with a 5 s or longer Undo (follows the
+    accessibility timeout), by swipe, ⋮ menu or multi-select.
+  - On leave, the phone keeps the connection up to 15 s, with no audio, so queued deletes finish. Failures come back
+    with a reason.
+  - Saved conversations are on by default for profiles first seen after 0.2.8.
+  - Colors come only from the existing appearance tokens (Light, Dark, Electronic Moonlight).
+- Protocol changes (additive; the watch ignores them):
+  - Canonical delete as a durable intent, never resent.
+  - Snapshot format 5, which reads format 4.
+  - New fields: `replyCarriedOver`, `TurnView.text` and `sentAtMs`, `deleteBlock`, `MetadataStatus.BUSY`,
+    per-profile `deletesNotSent`.
+  - Metadata calls are no longer fenced by conversation switches.
+- Tests: protocol 1,073 (6 skipped), client 23, mobile 393, wear 18, all passing; `:mobile:lintDebug` 0 errors /
+  0 warnings. Device tests on the Android 10 emulator: the four connection-health tests updated for the new sheet
+  now pass. 18 other failures are environmental: they also fail on the 0.2.7 code there (no Wear services, API-31
+  widget fields, injection permissions).
+- Bundle (upload key, same cert as 0.2.7): `.local/releases/0.2.8-beta/quantum-relay-phone-0.2.8-beta-20012.aab`
+  (SHA-256 `0ea820d7…e65b96`).
+- Screens in all three appearances: `.local/releases/0.2.8-beta/screens/` (ignored).
+- Next: Quantum's device test on the S25. In particular: delete, Undo and rotate; leave right after a multi-delete;
+  replies and status in a saved conversation; and the reason shown when playback stops. Still owed:
+  `relay/delivery` push (only when told).
+- Known, deferred (see the review ledger lines carried into the release notes):
+  - A held card or picture can repeat for one turn.
+  - `reattach` can still mark an in-flight delete "not confirmed".
+  - Thread scroll state is not saved across rotation.
 
 ## 2026-11-27: phone 0.2.7-beta (20011), Relay hold-to-talk (plan V5) — NOT released
 
