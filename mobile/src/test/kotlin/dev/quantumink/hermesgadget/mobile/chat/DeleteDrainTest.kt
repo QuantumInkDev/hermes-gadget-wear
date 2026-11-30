@@ -93,4 +93,12 @@ class DeleteDrainTest {
             assertFalse(phase.name, deletesCanFinish(relay(phase, pending = false)))
         }
     }
+
+    @Test
+    fun drainingObserverWritesNothing() {
+        assertEquals(StockObservation.WRITE, stockObservation(live = true, draining = false))
+        assertEquals(StockObservation.WRITE, stockObservation(live = true, draining = true))
+        assertEquals(StockObservation.HOLD, stockObservation(live = false, draining = true))
+        assertEquals(StockObservation.IGNORE, stockObservation(live = false, draining = false))
+    }
 }

@@ -21,10 +21,12 @@ import dev.quantumink.hermesgadget.client.WalkingReply
 import dev.quantumink.hermesgadget.client.WalkingSpeech
 import dev.quantumink.hermesgadget.mobile.chat.DELETE_GRACE_MS
 import dev.quantumink.hermesgadget.mobile.chat.DeleteDrain
+import dev.quantumink.hermesgadget.mobile.chat.StockObservation
 import dev.quantumink.hermesgadget.mobile.chat.PendingDeletes
 import dev.quantumink.hermesgadget.mobile.chat.QuickChatHistory
 import dev.quantumink.hermesgadget.mobile.chat.deletesCanFinish
 import dev.quantumink.hermesgadget.mobile.chat.drainOnLeave
+import dev.quantumink.hermesgadget.mobile.chat.stockObservation
 import dev.quantumink.hermesgadget.protocol.CatalogPage
 import dev.quantumink.hermesgadget.protocol.ClientSpeech
 import dev.quantumink.hermesgadget.protocol.ConnectionObserver
@@ -158,6 +160,9 @@ class PhoneConversation @JvmOverloads constructor(
      */
     private val deleteDrain = DeleteDrain(SystemClock::elapsedRealtime)
     private var drainSerial = 0L
+
+    /** Newest stock state seen while draining; never shown or saved until the same chat returns. Under this lock. */
+    private var drainLatest: ConnectionState? = null
     private var drainSettled = false
     private var drainTimer: Runnable? = null
     private val mutable = MutableStateFlow(PhoneConversationState())
@@ -527,9 +532,10 @@ class PhoneConversation @JvmOverloads constructor(
             override fun stateChanged(state: ConnectionState) =
                 synchronized(this@PhoneConversation) {
                     val live = active(version)
-                    // Left with deletes still being sent: nothing reacts (audio already stopped), but the state is
-                    // kept, so the same chat shown again carries on from where this connection is.
-                    if (live || drainingSocket(version)) {
+                    // Left with deletes still being sent: the chat you left is not touched (no reply, no visit
+                    // history). Only the newest state is held, for the same chat shown again.
+                    if (stockObservation(live, drainingSocket(version)) == StockObservation.HOLD) drainLatest = state
+                    if (live) {
                         val previous = mutable.value.connection
                         if (live && state.conversation.mode == ConversationMode.THINKING &&
                             previous.conversation.mode != ConversationMode.THINKING
@@ -1383,6 +1389,7 @@ class PhoneConversation @JvmOverloads constructor(
     private fun endDrain() {
         deleteDrain.cancel()
         drainSettled = false
+        drainLatest = null
         drainTimer?.let { main.removeCallbacks(it) }
         drainTimer = null
     }
@@ -1403,9 +1410,15 @@ class PhoneConversation @JvmOverloads constructor(
         ) {
             return false
         }
+        val held = drainLatest
         endDrain()
+        if (held != null) {
+            // A fresh snapshot of where the connection is now; the visit history stays as hide() cleared it.
+            saved.getValue(profile.endpoint.url).reply = held.conversation.reply.take(32768)
+            mutable.update { it.copy(connection = held) }
+        }
         val ui = relay.currentState.takeIf { it.foregroundSession == relayForeground } ?: current.relay
-        mutable.value = current.copy(page = page, visible = true, mediaMuted = mediaMuted(), relay = ui)
+        mutable.update { it.copy(page = page, visible = true, mediaMuted = mediaMuted(), relay = ui) }
         // Relay speech was withdrawn on leaving; this socket negotiated Relay, so it returns as startConnection set it.
         if (socket.relayTransport != null) {
             relaySession.perform(profile.endpoint.url, relayForeground) {

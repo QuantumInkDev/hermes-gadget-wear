@@ -50,3 +50,13 @@ internal fun deletesCanFinish(ui: RelayUiState): Boolean = ui.deleteWorkPending 
 internal fun drainOnLeave(committed: Boolean, ui: RelayUiState, relaySocket: Boolean, recording: Boolean): Boolean =
     relaySocket && !recording && ui.voice.phase == VoicePhase.IDLE && ui.phase in DELETES_PROCEED &&
         (committed || ui.deleteWorkPending)
+
+/** What the stock connection observer does with a new state: only a visible chat writes anything. */
+internal enum class StockObservation { WRITE, HOLD, IGNORE }
+
+/** Visible: [WRITE]. Draining after leaving: [HOLD] (kept aside, written nowhere). Otherwise [IGNORE]. */
+internal fun stockObservation(live: Boolean, draining: Boolean): StockObservation = when {
+    live -> StockObservation.WRITE
+    draining -> StockObservation.HOLD
+    else -> StockObservation.IGNORE
+}
