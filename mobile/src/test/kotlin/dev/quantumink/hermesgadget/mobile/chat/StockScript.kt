@@ -7,8 +7,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Drives a real stock [Conversation] the way the server does, so tests see the exact objects the phone sees: parsed
- * replies are new strings, and a new turn keeps the old reply on screen while it starts a new reply revision.
+ * Drives a real stock [Conversation] the way the server does, so tests see the states the phone sees: a new turn keeps
+ * the old reply on screen (marked `replyCarriedOver`) until its own content arrives.
  */
 internal class StockScript {
     private val conversation = Conversation().also { it.setPaired(true) }
@@ -49,7 +49,7 @@ internal class StockScript {
                 if (outcome != null) put("outcome", outcome)
             }
         )
-        // Through the wire format, as the socket does: every received string is a new object.
+        // Through the wire format, as the socket does.
         conversation.receive(requireNotNull(Message.parse(message.encode())), ++now)
     }
 }

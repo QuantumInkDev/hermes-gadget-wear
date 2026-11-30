@@ -81,8 +81,8 @@ class QuickChatHistoryTest {
     @Test fun carriedOverReplyIsNotArchivedTwice() {
         val first = turn(1)
         val history = QuickChatHistory.archive(emptyList(), first)
-        // Same reply revision (and so the same reply object), new words: the reply belongs to the earlier exchange.
-        val unanswered = first.copy(transcript = "question 2")
+        // New words, but the reply on screen is still the earlier exchange's.
+        val unanswered = first.copy(transcript = "question 2", replyCarriedOver = true)
         val kept = QuickChatHistory.archive(history, unanswered)
         assertEquals(2, kept.size)
         assertEquals("question 2", kept.last().transcript)
@@ -92,9 +92,9 @@ class QuickChatHistoryTest {
     }
 
     @Test fun identicalTextNewRevisionKeepsBothReplies() {
-        // Two separately received "OK"s: equal text, different objects and revisions (a fresh state is a new revision).
-        val first = ConversationState(transcript = "Ready?", reply = String(charArrayOf('O', 'K')))
-        val second = ConversationState(transcript = "Still there?", reply = String(charArrayOf('O', 'K')))
+        // Two separately received "OK"s: equal text, different revisions (a fresh state is a new revision).
+        val first = ConversationState(transcript = "Ready?", reply = "OK")
+        val second = ConversationState(transcript = "Still there?", reply = "OK")
         val history = QuickChatHistory.archive(QuickChatHistory.archive(emptyList(), first), second)
         assertEquals(listOf("OK", "OK"), history.map { it.reply })
     }
@@ -105,9 +105,10 @@ class QuickChatHistoryTest {
         script.send("Ready?")
         history = QuickChatHistory.archive(history, script.answer("Ready?", "OK"))
         script.send("Still there?")
-        // The turn fails: the old "OK" stays on screen with a new revision, so only object identity shows it is old.
+        // The turn fails: the old "OK" stays on screen, marked as carried over.
         val failed = script.fail("Still there?")
         assertEquals("OK", failed.reply)
+        assertTrue(failed.replyCarriedOver)
         history = QuickChatHistory.archive(history, failed)
         assertEquals(listOf("Ready?", "Still there?"), history.map { it.transcript })
         assertEquals(listOf("OK", ""), history.map { it.reply })
@@ -120,6 +121,12 @@ class QuickChatHistoryTest {
         script.send("Still there?")
         history = QuickChatHistory.archive(history, script.answer("Still there?", "OK"))
         assertEquals(listOf("OK", "OK"), history.map { it.reply })
+    }
+
+    @Test fun carriedOverWithNothingArchivedBeforeIsKept() {
+        // Nothing earlier holds it, so dropping it would lose it.
+        val held = ConversationState(reply = "Kept from last time", replyCarriedOver = true)
+        assertEquals(listOf("Kept from last time"), QuickChatHistory.archive(emptyList(), held).map { it.reply })
     }
 
     @Test fun cancelledTurnWithNoWordsArchivesNothing() {

@@ -284,6 +284,136 @@ class ConversationTest {
         assertEquals(0f, pcmLevel(byteArrayOf(1)), 0f)
     }
 
+    @Test
+    fun newTurnMarksHeldReplyCarriedOver() {
+        val c = answered("t1", "OK")
+        assertFalse(c.state.replyCarriedOver)
+        c.sendText("Again", 10)
+        assertTrue(c.state.replyCarriedOver)
+        assertEquals("OK", c.state.reply)
+        c.receive(message("turn.start") { put("turn", "t2") }, 11)
+        assertTrue(c.state.replyCarriedOver)
+        // A turn that ends without content of its own leaves the old reply carried over.
+        c.receive(message("turn.end") {
+            put("turn", "t2")
+            put("outcome", "failure")
+        }, 12)
+        assertTrue(c.state.replyCarriedOver)
+        val recording = answered("t1", "OK")
+        recording.startRecording(20)
+        assertTrue(recording.state.replyCarriedOver)
+        val serverTurn = answered("t1", "OK")
+        serverTurn.receive(message("turn.start") { put("turn", "t2") }, 30)
+        assertTrue(serverTurn.state.replyCarriedOver)
+    }
+
+    @Test
+    fun firstReplyOfNewTurnClearsCarriedOver() {
+        val c = answered("t1", "OK")
+        c.sendText("Again", 10)
+        c.receive(message("turn.start") { put("turn", "t2") }, 11)
+        c.receive(reply("reply.delta", "O", "t2"), 12)
+        assertFalse(c.state.replyCarriedOver)
+        assertEquals("O", c.state.reply)
+        // An interim status line is not reply content.
+        val interim = answered("t1", "OK")
+        interim.sendText("Again", 10)
+        interim.receive(message("turn.start") { put("turn", "t2") }, 11)
+        interim.receive(
+            message("reply") {
+                put("text", "Looking it up")
+                put("turn", "t2")
+                put("interim", true)
+            },
+            12
+        )
+        assertTrue(interim.state.replyCarriedOver)
+        // The same words as before are still this turn's own reply.
+        val same = answered("t1", "OK")
+        same.sendText("Again", 10)
+        same.receive(message("turn.start") { put("turn", "t2") }, 11)
+        same.receive(reply("reply", "OK", "t2"), 12)
+        assertFalse(same.state.replyCarriedOver)
+    }
+
+    @Test
+    fun cardOrPictureOfNewTurnClearsCarriedOver() {
+        val card = answered("t1", "OK")
+        card.sendText("Again", 10)
+        card.receive(
+            message("display") {
+                put("title", "Draft")
+                put("body", "Body")
+            },
+            11
+        )
+        assertFalse(card.state.replyCarriedOver)
+        val picture = answered("t1", "OK")
+        picture.sendText("Again", 10)
+        picture.receive(
+            message("image.start") {
+                put("stream", 7)
+                put("width", 1)
+                put("height", 1)
+                put("format", "rgb565")
+            },
+            11
+        )
+        picture.binary(BinaryFrame(BinaryFrame.IMAGE, 7, 0, byteArrayOf(0, 0)), 12)
+        assertTrue(picture.state.replyCarriedOver)
+        picture.receive(message("image.end") { put("stream", 7) }, 13)
+        assertFalse(picture.state.replyCarriedOver)
+    }
+
+    @Test
+    fun freshConversationIsNotCarriedOver() {
+        assertFalse(Conversation().state.replyCarriedOver)
+        assertFalse(Conversation(previousReply = "Kept from last time").state.replyCarriedOver)
+        // Nothing held: a new turn has nothing to carry over.
+        val c = paired()
+        c.sendText("Hello", 1)
+        assertFalse(c.state.replyCarriedOver)
+        c.receive(message("turn.start") { put("turn", "t1") }, 2)
+        assertFalse(c.state.replyCarriedOver)
+    }
+
+    @Test
+    fun carriedOverEndsOnlyWhenNothingCarriedOverIsLeft() {
+        val c = paired()
+        c.receive(
+            message("display") {
+                put("title", "Draft")
+                put("body", "Body")
+                put("ttl_s", 1)
+            },
+            0
+        )
+        c.sendText("Again", 10)
+        assertTrue(c.state.replyCarriedOver)
+        c.tick(2000)
+        assertNull(c.state.card)
+        assertFalse(c.state.replyCarriedOver)
+        val held = answered("t1", "OK")
+        held.receive(
+            message("display") {
+                put("title", "Draft")
+                put("body", "Body")
+            },
+            5
+        )
+        held.sendText("Again", 10)
+        held.dismissDisplay()
+        // The old reply is still on screen, so it is still carried over.
+        assertTrue(held.state.replyCarriedOver)
+    }
+
+    /** A paired conversation whose turn [turn] answered [text] and ended. */
+    private fun answered(turn: String, text: String) = paired().also {
+        it.receive(message("turn.start") { put("turn", turn) }, 1)
+        it.receive(reply("reply", text, turn), 2)
+        it.receive(message("turn.end") { put("turn", turn) }, 3)
+    }
+
     private fun paired() = Conversation().also { it.setPaired(true) }
     private fun sends(effects: List<ConversationEffect>) =
         effects.filterIsInstance<ConversationEffect.Send>().map { it.message }

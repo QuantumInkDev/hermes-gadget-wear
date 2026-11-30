@@ -58,10 +58,24 @@ data class ConversationState(
     val microphoneFormat: String = "pcm16",
     val speakerFormat: String = "pcm16",
     val replyRevision: ReplyRevision = ReplyRevision(),
-    val replyChanging: Boolean = false
+    val replyChanging: Boolean = false,
+    /**
+     * True while the reply, card or picture on screen are still the previous turn's: set when a turn starts with
+     * them held, cleared when this turn's first reply text, card or picture arrives, or when nothing is held anymore.
+     * Presentation only; the watch ignores it.
+     */
+    val replyCarriedOver: Boolean = false
 ) {
     override fun toString(): String = "ConversationState(mode=" + mode + ", content=redacted)"
 }
+
+/** A reply, card or picture is held: what a new turn starts by carrying over. */
+private val ConversationState.holdsReplyContent: Boolean
+    get() = reply.isNotEmpty() || card != null || picture != null
+
+/** After held content was cleared: still carried over only while something carried over is left. */
+private fun ConversationState.carriedIfStillHeld(): ConversationState =
+    if (replyCarriedOver && !holdsReplyContent) copy(replyCarriedOver = false) else this
 
 /** Opaque, memory-only presentation revision. Never a server/session/message identity. */
 class ReplyRevision internal constructor() {
@@ -185,7 +199,7 @@ class Conversation(
             card = null,
             picture = null,
             level = 0f
-        )
+        ).carriedIfStillHeld()
         return listOf(ConversationEffect.CaptureStop, ConversationEffect.PlaybackStop) +
             recording?.let { listOf(ConversationEffect.RecordingOutcome(it, false)) }.orEmpty()
     }
@@ -199,7 +213,11 @@ class Conversation(
                     if (id == turn || id in retiredTurns) return emptyList()
                     if (turn != id) retireTurn(now)
                     turn = id
-                    state = state.copy(replyRevision = ReplyRevision(), replyChanging = true)
+                    state = state.copy(
+                        replyRevision = ReplyRevision(),
+                        replyChanging = true,
+                        replyCarriedOver = state.replyCarriedOver || state.holdsReplyContent
+                    )
                     if (upload == null && retiredHistoryTruncated) {
                         diagnostics.uncertainTurn(now)
                     } else if (upload == null) {
@@ -239,7 +257,8 @@ class Conversation(
                             reply = reply,
                             mode = ConversationMode.REPLY,
                             replyRevision = ReplyRevision(),
-                            replyChanging = message.type == "reply.delta"
+                            replyChanging = message.type == "reply.delta",
+                            replyCarriedOver = false
                         )
                         if (message.type ==
                             "reply"
@@ -322,7 +341,8 @@ class Conversation(
                             text(message, "title", 256),
                             text(message, "body", 8192),
                             deadline(message, now, 15.0, true)
-                        )
+                        ),
+                        replyCarriedOver = false
                     )
                     emptyList()
                 }
@@ -353,7 +373,8 @@ class Conversation(
                                 transfer.bytes.toByteArray(),
                                 transfer.expiresAt
                             ),
-                            card = null
+                            card = null,
+                            replyCarriedOver = false
                         )
                     } else {
                         notice("Image interrupted.", now)
@@ -466,7 +487,8 @@ class Conversation(
             status = "",
             transcript = "",
             replyRevision = ReplyRevision(),
-            replyChanging = true
+            replyChanging = true,
+            replyCarriedOver = state.holdsReplyContent
         )
         return effects +
             listOf(
@@ -493,7 +515,8 @@ class Conversation(
                 status = "",
                 transcript = "",
                 replyRevision = ReplyRevision(),
-                replyChanging = true
+                replyChanging = true,
+                replyCarriedOver = state.holdsReplyContent
             )
         return listOf(
             ConversationEffect.PlaybackStop,
@@ -672,7 +695,7 @@ class Conversation(
     }
 
     fun dismissDisplay() {
-        state = state.copy(card = null, picture = null)
+        state = state.copy(card = null, picture = null).carriedIfStillHeld()
     }
 
     fun report(text: String, now: Long) {
@@ -694,8 +717,10 @@ class Conversation(
             state = state.copy(notice = "")
             noticeExpiresAt = null
         }
-        if (state.card?.expiresAt?.let { now >= it } == true) state = state.copy(card = null)
-        if (state.picture?.expiresAt?.let { now >= it } == true) state = state.copy(picture = null)
+        if (state.card?.expiresAt?.let { now >= it } == true) state = state.copy(card = null).carriedIfStillHeld()
+        if (state.picture?.expiresAt?.let { now >= it } == true) {
+            state = state.copy(picture = null).carriedIfStillHeld()
+        }
         if (image?.expiresAt?.let { now >= it } == true) image = null
         if (upload?.let { now - it.started >= 60000 } == true) effects += finishRecording(now)
         for (id in actionsPending.filterValues { now >= it }.keys.toList()) {

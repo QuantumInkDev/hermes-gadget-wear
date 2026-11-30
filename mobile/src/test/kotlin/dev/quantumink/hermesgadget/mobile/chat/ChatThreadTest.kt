@@ -4,6 +4,7 @@ import dev.quantumink.hermesgadget.client.PlaybackStop
 import dev.quantumink.hermesgadget.protocol.Card
 import dev.quantumink.hermesgadget.protocol.ConversationMode
 import dev.quantumink.hermesgadget.protocol.ConversationState
+import dev.quantumink.hermesgadget.protocol.Picture
 import dev.quantumink.hermesgadget.protocol.Prompt
 import dev.quantumink.hermesgadget.protocol.relay.HistoryRole
 import dev.quantumink.hermesgadget.protocol.relay.session.RetainedMessage
@@ -57,6 +58,7 @@ class ChatThreadTest {
         // A typed send: the old "OK" stays in the state with a new revision until the answer arrives.
         val thinking = script.send("Still there?")
         assertEquals("OK", thinking.reply)
+        assertTrue(thinking.replyCarriedOver)
         assertEquals(listOf("you:Ready?", "bot:OK", "working"), kinds(quickChatRows(visit, thinking)))
         val answered = script.answer("Still there?", "Yes")
         assertEquals(
@@ -90,22 +92,30 @@ class ChatThreadTest {
         assertEquals(listOf("you:Ready?", "bot:OK", "you:Still there?", "working"), kinds(quickChatRows(visit, next)))
     }
 
-    @Test fun sameRevisionReplyIsCarriedOverEvenWithNewWords() {
+    @Test fun carriedOverFlagHidesTheLiveReplyButNotYourWords() {
         val first = exchange(1)
         val visit = QuickChatHistory.archive(emptyList(), first)
-        val echoed = first.copy(transcript = "question 2")
+        val echoed = first.copy(transcript = "question 2", replyCarriedOver = true)
         assertEquals(listOf("you:question 1", "bot:answer 1", "you:question 2"), kinds(quickChatRows(visit, echoed)))
     }
 
-    @Test fun cardIsShownOnceUntilANewOneArrives() {
+    @Test fun carriedOverCardAndPictureAreNotRedrawn() {
         val card = Card("Draft", "Body", null)
-        val first = exchange(1).copy(card = card)
-        val next = exchange(2).copy(card = card)
-        val rows = quickChatRows(listOf(first), next).filterIsInstance<ThreadRow.QuickReply>()
-        assertEquals(card, rows[0].card)
-        assertNull(rows[1].card)
-        val fresh = Card("Draft", "Body", null)
-        assertEquals(fresh, quickChatRows(listOf(first), next.copy(card = fresh)).filterIsInstance<ThreadRow.QuickReply>()[1].card)
+        val picture = Picture(1, 1, ByteArray(2), null)
+        val visit = QuickChatHistory.archive(emptyList(), exchange(1).copy(card = card, picture = picture))
+        val working = ConversationState(
+            mode = ConversationMode.THINKING,
+            busy = true,
+            reply = "answer 1",
+            card = card,
+            picture = picture,
+            replyCarriedOver = true
+        )
+        val live = quickChatRows(visit, working)
+        assertEquals(listOf("you:question 1", "bot:answer 1", "working"), kinds(live))
+        val fresh = Card("Next", "Body", null)
+        val arrived = working.copy(card = fresh, picture = null, replyCarriedOver = false, reply = "answer 2")
+        assertEquals(fresh, quickChatRows(visit, arrived).filterIsInstance<ThreadRow.QuickReply>().last().card)
     }
 
     @Test fun firstTurnWorkingShowsTheWorkingBubbleButListeningDoesNot() {

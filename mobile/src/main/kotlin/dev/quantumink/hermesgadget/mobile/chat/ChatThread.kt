@@ -84,8 +84,8 @@ internal sealed interface ThreadRow {
     ) : ThreadRow
 
     /**
-     * A Quick chat reply, archived or [live]. Only what the turn did not carry over is drawn: [showText] for the reply,
-     * and the [card] and [picture] when they are new.
+     * A Quick chat reply, archived or [live]: [showText] for the reply text, and its [card] and [picture]. A
+     * carried-over reply never gets here (see [quickChatRows]).
      */
     data class QuickReply(
         override val key: String,
@@ -116,27 +116,30 @@ internal sealed interface ThreadRow {
 
 /**
  * Quick chat: this visit's archived turns, then the live exchange. The live exchange is skipped when it is the archived
- * last turn itself (a rejected send leaves it unchanged; `QuickChatHistory.sameExchange`).
+ * last turn itself (a rejected send leaves it unchanged; `QuickChatHistory.sameExchange`), also once its carried-over
+ * reply is set aside.
  *
- * What a turn only carried over from the turn before (the same reply, card or picture object; see
- * `QuickChatHistory.fresh`) is not drawn twice. While the live turn works on its answer, a working bubble stands where
- * the reply will be. Keys follow the archive index, so the live exchange keeps its key when it is archived.
+ * While the live turn still shows the previous reply, card or picture (`ConversationState.replyCarriedOver`), they are
+ * not drawn a second time, and while the turn works a working bubble stands where its reply will be. Keys follow the
+ * archive index, so the live exchange keeps its key when it is archived.
  */
 internal fun quickChatRows(visitTurns: List<ConversationState>, live: ConversationState): List<ThreadRow> {
     val rows = ArrayList<ThreadRow>()
-    fun add(index: Int, isLive: Boolean) {
-        val turn = if (isLive) live else visitTurns[index]
-        val shown = QuickChatHistory.fresh(visitTurns.subList(0, index), turn)
-        if (shown.transcript.isNotBlank()) rows.add(ThreadRow.Mine("q$index-you", shown.transcript))
-        val showText = shown.reply.isNotBlank()
-        if (showText || shown.card != null || shown.picture != null) {
-            rows.add(ThreadRow.QuickReply("q$index-bot", turn, showText, shown.card, shown.picture, isLive))
+    fun add(index: Int, turn: ConversationState, isLive: Boolean) {
+        if (turn.transcript.isNotBlank()) rows.add(ThreadRow.Mine("q$index-you", turn.transcript))
+        val showText = turn.reply.isNotBlank()
+        if (showText || turn.card != null || turn.picture != null) {
+            rows.add(ThreadRow.QuickReply("q$index-bot", turn, showText, turn.card, turn.picture, isLive))
         } else if (isLive && turn.busy && turn.mode != ConversationMode.LISTENING && turn.prompt == null) {
             rows.add(ThreadRow.Working("q$index-bot"))
         }
     }
-    visitTurns.indices.forEach { add(it, false) }
-    if (visitTurns.isEmpty() || !QuickChatHistory.sameExchange(visitTurns.last(), live)) add(visitTurns.size, true)
+    visitTurns.forEachIndexed { index, turn -> add(index, turn, false) }
+    val last = visitTurns.lastOrNull()
+    val own = QuickChatHistory.ownContent(visitTurns, live)
+    if (last == null || !(QuickChatHistory.sameExchange(last, live) || QuickChatHistory.sameExchange(last, own))) {
+        add(visitTurns.size, own, true)
+    }
     return rows
 }
 
