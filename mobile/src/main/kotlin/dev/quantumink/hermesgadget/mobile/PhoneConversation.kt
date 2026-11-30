@@ -143,6 +143,8 @@ class PhoneConversation @JvmOverloads constructor(
     private val relayFactory: (Application, (RelayUiState) -> Unit) -> RelayController =
         PhoneRelay::controller
 ) : AndroidViewModel(application) {
+    /** Internal so a test can substitute an in-memory store. */
+    internal var relayDefaults: RelayDefaults = RelayDefaults(SharedPrefsRelayDefaultsStore(application))
     private class Saved(
         var draft: String = "",
         var reply: String = "",
@@ -343,6 +345,19 @@ class PhoneConversation @JvmOverloads constructor(
             }
         }
         reconnectKnown(profile)
+        applyRelayDefault(profile, page)
+    }
+
+    /**
+     * A profile first seen after the 0.2.8 upgrade asks for saved conversations once, the first time its chat opens
+     * (RelayDefaults). Only for a wss endpoint; a user's later choice is never overridden. At the enrollment cap the
+     * controller reports the usual reason and the switch stays off.
+     */
+    private fun applyRelayDefault(profile: EndpointProfile, page: CatalogPage?) {
+        val key = page?.key ?: return
+        if (!profile.endpoint.isTls || !relayDefaults.shouldDefaultOn(key)) return
+        relayDefaults.markDefaulted(key)
+        relayEnable(true)
     }
 
     /**

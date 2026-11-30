@@ -345,6 +345,14 @@ class MainActivity : ComponentActivity() {
             shareToken = savedInstanceState.getString("share_token")
             pendingShare = savedInstanceState.getString("pending_share")
         }
+        // Saved conversations default on only for profiles first seen after this upgrade. The catalog already stored on
+        // the phone (never a network result) is recorded once; if it cannot be read yet, the next start tries again.
+        lifecycleScope.launch(Dispatchers.IO) {
+            val keys = runCatching {
+                CatalogRepository.get(this@MainActivity).savedPages().map { it.key }
+            }.getOrNull()
+            RelayDefaults(SharedPrefsRelayDefaultsStore(this@MainActivity)).seedIfNeeded(keys)
+        }
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                 consumeAction()
