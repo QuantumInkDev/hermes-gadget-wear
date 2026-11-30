@@ -6,6 +6,7 @@ import android.app.Instrumentation
 import android.content.ClipboardManager
 import android.content.Intent
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.runtime.mutableStateOf
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.quantumink.hermesgadget.client.Appearance
@@ -184,7 +185,7 @@ class ConnectionHealthTest {
                 current.value =
                     current.value.copy(sessionVersion = current.value.sessionVersion + 1)
             }
-            fixture.await { fixture.find("Connection details", description = true) != null }
+            fixture.await { fixture.find("More options", description = true) != null }
             open(fixture)
             fixture.scrollTo("Preview safe report")
             assertEquals(null, fixture.find("Copy report"))
@@ -227,14 +228,14 @@ class ConnectionHealthTest {
                         }
                     )
                     capture(fixture, "${appearance.name}-${stage.name}")
-                    fixture.click("Close")
+                    close(fixture)
                 }
                 fixture.show(mode = appearance) { modifier ->
                     Content(PhoneConversationState(), modifier)
                 }
                 open(fixture)
                 fixture.scrollTo("Route: Not observed")
-                fixture.click("Close")
+                close(fixture)
             }
         }
     }
@@ -261,9 +262,28 @@ class ConnectionHealthTest {
         }
     }
 
+    /** The sheet's Close sits at the top of its scrolling column, so scroll back up to it first. */
+    private fun close(fixture: NativePhoneFixture) {
+        fun scrollUp(node: AccessibilityNodeInfo?): Boolean {
+            node ?: return false
+            if (node.isScrollable && node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                return true
+            }
+            for (index in 0 until node.childCount) if (scrollUp(node.getChild(index))) return true
+            return false
+        }
+        repeat(30) {
+            if (fixture.find("Close") != null) return@repeat
+            scrollUp(instrumentation.uiAutomation.rootInActiveWindow)
+            SystemClock.sleep(100)
+        }
+        fixture.click("Close")
+    }
+
     private fun open(fixture: NativePhoneFixture) {
-        fixture.click("Connection details", description = true)
-        fixture.click("Connection health")
+        fixture.click("More options", description = true)
+        fixture.click("Connection & health")
+        fixture.click("Details")
         fixture.await {
             fixture.find("This phone only. Watch diagnostics are displayed on the watch.") !=
                 null

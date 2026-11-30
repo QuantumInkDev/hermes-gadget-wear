@@ -23,10 +23,9 @@ class ConnectionHealthLifecycleTest {
         try {
             openPreview()
             instrumentation.runOnMainSync { activity.recreate() }
-            await { node("Connection details", true) != null }
+            await { node("More options", true) != null }
             assertFalse(nodes().any { it.text?.toString() == "Report preview (frozen)" })
-            click("Connection details", true)
-            click("Connection health")
+            openHealth()
             scrollTo("Preview safe report")
             assertNotNull(node("Preview safe report"))
             assertFalse(nodes().any { it.text?.toString() == "Copy report" })
@@ -73,11 +72,17 @@ class ConnectionHealthLifecycleTest {
                 DiagnosticsTestActivity::class.java
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ) as DiagnosticsTestActivity
-        ).also { await { node("Connection details", true) != null } }
+        ).also { await { node("More options", true) != null } }
+
+    /** Top bar overflow, then "Connection & health", then the sheet's "Details" expander. */
+    private fun openHealth() {
+        click("More options", true)
+        click("Connection & health")
+        click("Details")
+    }
 
     private fun openPreview() {
-        click("Connection details", true)
-        click("Connection health")
+        openHealth()
         scrollTo("Preview safe report")
         click("Preview safe report")
         scrollTo("Copy report")
