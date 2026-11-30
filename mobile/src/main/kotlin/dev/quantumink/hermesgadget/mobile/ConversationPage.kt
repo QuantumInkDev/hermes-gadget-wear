@@ -346,7 +346,7 @@ private fun ThreadRowView(
         is ThreadRow.QuickReply -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             BotBubble(speaker) {
                 // Archived replies are settled: their actions stay available. The live one pauses as it did in 0.2.7.
-                if (row.showText) StructuredReply(row.state, profileKey, !row.live || (paired && !listening))
+                if (row.showText) StructuredReply(row.state, profileKey, !row.live || (paired && !listening), actionsBelow = true)
                 row.card?.let {
                     Text(it.title, style = MaterialTheme.typography.titleMedium)
                     Text(it.body)
@@ -363,11 +363,11 @@ private fun ThreadRowView(
         is ThreadRow.Working -> WorkingBubble(speaker)
         is ThreadRow.SavedReply -> BotBubble(speaker) {
             val reply = remember(row.line.id, row.line.text) { ConversationState(reply = row.line.text) }
-            StructuredReply(reply, "line:" + row.line.id, true)
+            StructuredReply(reply, "line:" + row.line.id, true, actionsBelow = true)
         }
         is ThreadRow.CopyReply -> BotBubble(speaker) {
             val reply = remember(row.key, row.text) { ConversationState(reply = row.text) }
-            StructuredReply(reply, "copy:" + row.key, true)
+            StructuredReply(reply, "copy:" + row.key, true, actionsBelow = true)
         }
         is ThreadRow.Approval -> ApprovalCard(row.prompt, row.canAnswer, answer)
         is ThreadRow.Pairing -> PairingCard(row.code, row.command, { copied ->

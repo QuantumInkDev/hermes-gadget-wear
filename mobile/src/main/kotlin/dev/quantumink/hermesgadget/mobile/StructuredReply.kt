@@ -9,6 +9,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -37,7 +39,8 @@ internal fun StructuredReply(
     conversation: ConversationState,
     profileKey: String,
     enabled: Boolean,
-    actions: ReplyPlatformActions = ReplyPlatformActions(LocalContext.current)
+    actions: ReplyPlatformActions = ReplyPlatformActions(LocalContext.current),
+    actionsBelow: Boolean = false
 ) {
     // No saveable/server state: remount, reconnect, turn or publication clears local checks.
     key(profileKey, conversation.replyRevision) {
@@ -47,7 +50,7 @@ internal fun StructuredReply(
         val checks = remember { mutableStateMapOf<Pair<Int, Int>, Boolean>() }
         val active = enabled && !conversation.busy && !conversation.replyChanging &&
             conversation.prompt == null
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val replyActions: @Composable () -> Unit = {
             TextButton({ plain = !plain }) { Text(if (plain) "Show cards" else "Full text") }
             TextButton({
                 notice = if (actions.copyResponse(conversation.reply)) {
@@ -56,11 +59,22 @@ internal fun StructuredReply(
                     "Clipboard unavailable. The response is still readable."
                 }
             }, enabled = active) { Text("Copy full response") }
+        }
+        val noticeText: @Composable () -> Unit = {
             if (notice.isNotEmpty()) {
                 Text(
                     notice,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+        Column(
+            Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(if (actionsBelow) 4.dp else 10.dp)
+        ) {
+            if (!actionsBelow) {
+                replyActions()
+                noticeText()
             }
             if (plain || parsed !is ReplyPresentation.Accepted) {
                 SelectableReplyText(conversation.reply)
@@ -144,7 +158,19 @@ internal fun StructuredReply(
                     }
                 }
             }
-            if (!active) Text("Reply actions are paused while the conversation is changing.")
+            if (actionsBelow) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                    replyActions()
+                }
+                noticeText()
+            }
+            if (!active) {
+                Text(
+                    "Reply actions are paused while the conversation is changing.",
+                    style = if (actionsBelow) MaterialTheme.typography.bodySmall else LocalTextStyle.current,
+                    color = if (actionsBelow) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current
+                )
+            }
         }
     }
 }
