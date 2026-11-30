@@ -4,6 +4,7 @@ import dev.quantumink.hermesgadget.protocol.relay.session.ConversationItem
 import dev.quantumink.hermesgadget.protocol.relay.session.DeleteBlock
 import dev.quantumink.hermesgadget.protocol.relay.session.MetadataIntent
 import dev.quantumink.hermesgadget.protocol.relay.session.MetadataStatus
+import dev.quantumink.hermesgadget.protocol.relay.session.RelayPhase
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -170,11 +171,12 @@ internal fun deleteTargets(chosen: Set<String>, visible: List<ConversationItem>)
 internal fun selectAll(visible: List<ConversationItem>): Set<String> =
     visible.filter { it.deleteBlock == DeleteBlock.NONE }.mapTo(LinkedHashSet()) { it.id }
 
-internal fun unavailableText(count: Int): String? = when {
-    count <= 0 -> null
-    count == 1 -> "1 conversation can't be shown now"
-    else -> "$count conversations can't be shown now"
-}
+internal fun unavailableText(count: Int): String? =
+    if (count <= 0) null else "$count conversation views are pending or unavailable."
+
+/** Intent groups (Not confirmed, Other edits) show whenever Relay is on and not stopped or awaiting review. */
+internal fun intentGroupsVisible(enabled: Boolean, phase: RelayPhase): Boolean =
+    enabled && phase != RelayPhase.STOPPED && phase != RelayPhase.REVIEW_REQUIRED
 
 /** Today's rename and bookmark status wording, word for word. */
 internal fun editStatusText(status: MetadataStatus): String = when (status) {

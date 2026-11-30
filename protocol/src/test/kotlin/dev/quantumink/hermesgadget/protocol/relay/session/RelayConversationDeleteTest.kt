@@ -475,7 +475,9 @@ class RelayConversationDeleteTest {
         f.connect()
         f.listAnd(row(1), row(2), row(3))
         assertEquals(1, f.ui.deletesNotSent)
-        f.controller.deleteConversations(listOf(id(3).value))
+        // The delete lost at hide still blocks every row, so a batch that asks for one would count it as not sent;
+        // an empty batch is the clean way to see the count start over.
+        f.controller.deleteConversations(emptyList())
         f.run()
         assertEquals(0, f.ui.deletesNotSent)
     }
@@ -494,6 +496,32 @@ class RelayConversationDeleteTest {
         assertTrue(f.frames(delete).isEmpty())
         assertEquals(listOf(Dto.conversation.value, id(2).value), ids(f))
         assertTrue(f.store.reread().section.intents.isEmpty())
+    }
+
+    @Test fun blockedIdInBatchCountsAsNotSent() {
+        val identity = ControllerFixture().identity
+        val stored = Seeds.sentTurn(identity, record = Seeds.record(identity))
+        val store = MemoryStore()
+        assertTrue(store.commit(stored.document, 0) is StoreCommit.Committed)
+        val f = ready(store)
+        f.listAnd(Dto.summary(), row(2))
+        assertEquals(DeleteBlock.TURN_RUNNING, f.ui.conversations.first().deleteBlock)
+        f.controller.deleteConversations(listOf(Dto.conversation.value, id(2).value))
+        f.run()
+        assertEquals(1, f.frames(delete).size)
+        assertEquals(1, f.ui.deletesNotSent)
+    }
+
+    @Test fun duplicateRequestIsNotCountedAsNotSent() {
+        val f = ready()
+        f.listAnd(row(1), row(2))
+        f.controller.deleteConversations(listOf(id(1).value, id(1).value))
+        f.run()
+        assertEquals(1, f.frames(delete).size)
+        assertEquals(0, f.ui.deletesNotSent)
+        f.controller.deleteConversations(listOf(id(1).value)) // already has an intent
+        f.run()
+        assertEquals(0, f.ui.deletesNotSent)
     }
 
     @Test fun revisionBelowOneBlocksDelete() {

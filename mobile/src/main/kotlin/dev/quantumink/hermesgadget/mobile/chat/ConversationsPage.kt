@@ -250,8 +250,12 @@ internal fun ConversationsPage(
                         openChat()
                     }
                 }
+                val groups = intentGroupsVisible(relay.enabled, relay.phase)
                 when {
-                    phoneCopies -> phoneCopyItems(relay, relayActions, openChat)
+                    phoneCopies -> {
+                        phoneCopyItems(relay, relayActions, openChat)
+                        if (groups) intentGroups(relay, speaker, knownTitles, relayActions)
+                    }
                     online -> savedItems(
                         relay, sections, speaker, now, selecting, chosen, query, filter, knownTitles,
                         relayActions, openChat,
@@ -260,6 +264,7 @@ internal fun ConversationsPage(
                         rename = { renaming = it },
                         delete = { startDelete(listOf(it)) }
                     )
+                    groups -> intentGroups(relay, speaker, knownTitles, relayActions)
                 }
             }
         }
@@ -615,6 +620,43 @@ private fun PhoneCopyRow(copy: RetainedThread, open: Boolean, onClick: () -> Uni
     )
 }
 
+/**
+ * "Not confirmed" deletes and "Other edits" whose conversation is not a listed row. Shown in every phase of
+ * [intentGroupsVisible], so a failed intent and its Stop tracking button never become unreachable.
+ */
+private fun LazyListScope.intentGroups(
+    relay: RelayUiState,
+    speaker: String,
+    knownTitles: Map<String, String?>,
+    actions: RelayActions
+) {
+    val orphans = orphanIntents(
+        relay.metadataIntents,
+        relay.conversations.mapTo(HashSet()) { it.id },
+        maybeInFlight = !relay.canEditMetadata
+    )
+    if (orphans.deletes.isNotEmpty()) {
+        item("orphans-label") { SectionLabel("Not confirmed") }
+        items(orphans.deletes, key = { "orphan:" + it.requestId.value }) { intent ->
+            val id = intent.conversationId.value
+            val title = knownTitles[id] ?: relay.retained.firstOrNull { it.id == id }?.title?.ifBlank { null }
+            Column {
+                ListRow(title = title ?: "A conversation", subtitle = "", icon = R.drawable.ic_conversations)
+                DeleteStatus(intent, speaker, listed = false, actions)
+            }
+        }
+    }
+    if (orphans.edits.isNotEmpty()) {
+        item("edits-label") { SectionLabel("Other edits") }
+        items(orphans.edits, key = { "edit:" + it.requestId.value }) { intent ->
+            Column {
+                Line(editLabel(intent))
+                EditStatus(intent, relay, actions)
+            }
+        }
+    }
+}
+
 private fun LazyListScope.savedItems(
     relay: RelayUiState,
     sections: ConversationSections,
@@ -701,31 +743,7 @@ private fun LazyListScope.savedItems(
         }
     }
     unavailableText(relay.listUnavailableCount)?.let { text -> item("unavailable") { Line(text) } }
-    val orphans = orphanIntents(
-        relay.metadataIntents,
-        relay.conversations.mapTo(HashSet()) { it.id },
-        maybeInFlight = !relay.canEditMetadata
-    )
-    if (orphans.deletes.isNotEmpty()) {
-        item("orphans-label") { SectionLabel("Not confirmed") }
-        items(orphans.deletes, key = { "orphan:" + it.requestId.value }) { intent ->
-            val id = intent.conversationId.value
-            val title = knownTitles[id] ?: relay.retained.firstOrNull { it.id == id }?.title?.ifBlank { null }
-            Column {
-                ListRow(title = title ?: "A conversation", subtitle = "", icon = R.drawable.ic_conversations)
-                DeleteStatus(intent, speaker, listed = false, actions)
-            }
-        }
-    }
-    if (orphans.edits.isNotEmpty()) {
-        item("edits-label") { SectionLabel("Other edits") }
-        items(orphans.edits, key = { "edit:" + it.requestId.value }) { intent ->
-            Column {
-                Line(editLabel(intent))
-                EditStatus(intent, relay, actions)
-            }
-        }
-    }
+    intentGroups(relay, speaker, knownTitles, actions)
     // Typed messages of conversations that are not open (today's "Your messages"; inside one, they sit under bubbles).
     if (relay.phase == RelayPhase.READY && relay.turns.isNotEmpty()) {
         item("turns-label") { SectionLabel("Your messages") }

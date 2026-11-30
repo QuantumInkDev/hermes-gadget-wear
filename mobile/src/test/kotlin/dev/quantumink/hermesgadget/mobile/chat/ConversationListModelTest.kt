@@ -11,6 +11,7 @@ import dev.quantumink.hermesgadget.protocol.relay.session.EnrollmentRecord
 import dev.quantumink.hermesgadget.protocol.relay.session.HistoryNamespace
 import dev.quantumink.hermesgadget.protocol.relay.session.MetadataIntent
 import dev.quantumink.hermesgadget.protocol.relay.session.MetadataStatus
+import dev.quantumink.hermesgadget.protocol.relay.session.RelayPhase
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayNotice
 import dev.quantumink.hermesgadget.protocol.relay.session.RelayReason
 import org.junit.Assert.assertEquals
@@ -227,8 +228,19 @@ class ConversationListModelTest {
     @Test
     fun unavailableCountLine() {
         assertNull(unavailableText(0))
-        assertEquals("1 conversation can't be shown now", unavailableText(1))
-        assertEquals("2 conversations can't be shown now", unavailableText(2))
+        assertEquals("1 conversation views are pending or unavailable.", unavailableText(1))
+        assertEquals("2 conversation views are pending or unavailable.", unavailableText(2))
+    }
+
+    @Test
+    fun intentGroupsVisibleWhenConnectingOrUnavailableOrOnPhoneCopies() {
+        assertTrue(intentGroupsVisible(true, RelayPhase.CONNECTING))
+        assertTrue(intentGroupsVisible(true, RelayPhase.UNAVAILABLE))
+        assertTrue(intentGroupsVisible(true, RelayPhase.READY))
+        assertTrue(intentGroupsVisible(true, RelayPhase.SELECTED))
+        assertFalse(intentGroupsVisible(true, RelayPhase.STOPPED))
+        assertFalse(intentGroupsVisible(true, RelayPhase.REVIEW_REQUIRED))
+        assertFalse(intentGroupsVisible(false, RelayPhase.READY))
     }
 
     /** Today's rename status wording, moved under each row, word for word. */

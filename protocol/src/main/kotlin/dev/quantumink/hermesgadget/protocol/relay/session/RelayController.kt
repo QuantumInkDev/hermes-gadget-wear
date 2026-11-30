@@ -1594,10 +1594,19 @@ class RelayController(
         deletesNotSent = 0 // a new batch starts the count over
         val blockOf = deleteRules(phase())
         val wanted = LinkedHashMap<String, Long>()
+        val seen = HashSet<String>()
+        val held = baseSection().intents.filter { it.namespace == owner }.map { it.conversationId.value }.toSet() +
+            deleteQueue.filter { it.namespace == owner }.map { it.conversationId.value } +
+            (durableRemovals() + listOfNotNull(undurableDeletion)).filter { it.namespace == owner }
+                .mapNotNull { it.conversationId }
         for (raw in conversationIds) {
-            val item = itemFor(raw) ?: continue
-            if (raw !in wanted && blockOf(item) == DeleteBlock.NONE) {
+            if (!seen.add(raw)) continue // a repeated id in the batch is the same request
+            if (raw in held) continue // a delete (or edit) for it already exists: a duplicate request, not a loss
+            val item = itemFor(raw)
+            if (item != null && blockOf(item) == DeleteBlock.NONE) {
                 wanted[raw] = item.revision
+            } else {
+                deletesNotSent++ // blocked, unknown or not listed: the user asked and it was not sent
             }
         }
         val selected = record()?.selectedConversationId
